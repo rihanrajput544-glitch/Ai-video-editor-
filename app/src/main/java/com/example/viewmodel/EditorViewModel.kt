@@ -7,7 +7,6 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
-import com.example.data.AutoEditorDatabase
 import com.example.data.ProjectRepository
 import com.example.data.SavedProjectSummary
 import com.example.engine.ExportEngine
@@ -94,9 +93,7 @@ data class EditorUiState(
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
-    private val repository = ProjectRepository(
-        AutoEditorDatabase.getInstance(appContext).projectDao()
-    )
+    private val repository = ProjectRepository(appContext)
 
     val playbackEngine = PlaybackEngine(appContext)
     val exportState: StateFlow<ExportEngine.ExportProgressState> = ExportEngine.state

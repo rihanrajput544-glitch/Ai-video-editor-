@@ -1,6 +1,5 @@
 package com.example.model
 
-import com.squareup.moshi.JsonClass
 import java.util.UUID
 
 enum class MediaType {
@@ -72,7 +71,6 @@ enum class ExportResolutionPreset(val label: String, val width: Int, val height:
     CUSTOM("Custom resolution", 1920, 1080)
 }
 
-@JsonClass(generateAdapter = true)
 data class VoiceoverAsset(
     val uriString: String,
     val displayName: String,
@@ -83,7 +81,6 @@ data class VoiceoverAsset(
     val waveformPeaks: List<Float> = emptyList()
 )
 
-@JsonClass(generateAdapter = true)
 data class StoryboardAsset(
     val id: String = UUID.randomUUID().toString(),
     val uriString: String,
@@ -98,7 +95,6 @@ data class StoryboardAsset(
     val parseMessage: String? = null
 )
 
-@JsonClass(generateAdapter = true)
 data class TimelineClip(
     val id: String = UUID.randomUUID().toString(),
     val sourceAssetId: String,
@@ -125,7 +121,6 @@ data class TimelineClip(
     val durationMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
 }
 
-@JsonClass(generateAdapter = true)
 data class VoiceoverTrackConfig(
     val volume: Float = 1.0f,
     val muted: Boolean = false,
@@ -133,7 +128,6 @@ data class VoiceoverTrackConfig(
     val fadeOutMs: Long = 0L
 )
 
-@JsonClass(generateAdapter = true)
 data class MusicTrackConfig(
     val uriString: String,
     val displayName: String,
@@ -146,7 +140,6 @@ data class MusicTrackConfig(
     val waveformPeaks: List<Float> = emptyList()
 )
 
-@JsonClass(generateAdapter = true)
 data class SfxClip(
     val id: String = UUID.randomUUID().toString(),
     val uriString: String,
@@ -164,7 +157,6 @@ data class SfxClip(
         get() = (trimEndMs - trimStartMs).coerceAtLeast(100L)
 }
 
-@JsonClass(generateAdapter = true)
 data class SubtitleCue(
     val id: String = UUID.randomUUID().toString(),
     val startMs: Long,
@@ -174,7 +166,6 @@ data class SubtitleCue(
     val durationMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
 }
 
-@JsonClass(generateAdapter = true)
 data class SubtitleStyle(
     val fontName: String = "Plus Jakarta Sans",
     val fontSizeSp: Float = 28f,
@@ -190,13 +181,11 @@ data class SubtitleStyle(
     val verticalMarginPercent: Float = 10f
 )
 
-@JsonClass(generateAdapter = true)
 data class ProjectSettings(
     val allowExceedVoiceover: Boolean = false,
     val openingGapMode: OpeningGapMode = OpeningGapMode.BLACK_FRAME
 )
 
-@JsonClass(generateAdapter = true)
 data class ExportConfig(
     val format: ExportFormat = ExportFormat.MP4_H264,
     val resolutionPreset: ExportResolutionPreset = ExportResolutionPreset.FHD_1080P,
@@ -215,7 +204,6 @@ data class ExportConfig(
     }
 }
 
-@JsonClass(generateAdapter = true)
 data class AutoEditorProject(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "Untitled Sync Project",

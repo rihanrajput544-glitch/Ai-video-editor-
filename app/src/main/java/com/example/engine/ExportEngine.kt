@@ -14,16 +14,17 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
-import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -234,7 +235,7 @@ object ExportEngine {
                 )
             }
 
-            val videoSequence = EditedMediaItemSequence.Builder(visualItems).build()
+            val videoSequence = EditedMediaItemSequence.withVideoFrom(visualItems)
 
             val audioMediaItem = MediaItem.Builder()
                 .setUri(Uri.fromFile(mixedWavFile))
@@ -242,7 +243,7 @@ object ExportEngine {
             val editedAudioItem = EditedMediaItem.Builder(audioMediaItem)
                 .setDurationUs(totalDurationMs * 1000L)
                 .build()
-            val audioSequence = EditedMediaItemSequence.Builder(listOf(editedAudioItem)).build()
+            val audioSequence = EditedMediaItemSequence.withAudioFrom(listOf(editedAudioItem))
 
             val compositionEffects = mutableListOf<Effect>()
             if (project.subtitleCues.isNotEmpty()) {
@@ -397,14 +398,12 @@ object ExportEngine {
                     )
                     .build()
 
-                val videoEffects = mutableListOf<Effect>()
-                if (abs(clip.speed - 1.0f) > 0.01f) {
-                    videoEffects += SpeedChangeEffect(clip.speed.coerceIn(0.25f, 4.0f))
-                }
-                videoEffects += transformEffect
-                videoEffects += presentationEffect
+                val videoEffects = mutableListOf<Effect>(
+                    transformEffect,
+                    presentationEffect
+                )
 
-                result += EditedMediaItem.Builder(item)
+                val builder = EditedMediaItem.Builder(item)
                     .setRemoveAudio(true) // Mixed cleanly in LocalAudioMixer
                     .setEffects(
                         androidx.media3.transformer.Effects(
@@ -412,7 +411,17 @@ object ExportEngine {
                             videoEffects
                         )
                     )
-                    .build()
+                if (abs(clip.speed - 1.0f) > 0.01f) {
+                    val speedValue = clip.speed.coerceIn(0.25f, 4.0f)
+                    builder.setSpeed(
+                        object : SpeedProvider {
+                            override fun getSpeed(presentationTimeUs: Long): Float = speedValue
+                            override fun getNextSpeedChangeTimeUs(presentationTimeUs: Long): Long = C.TIME_UNSET
+                        }
+                    )
+                }
+
+                result += builder.build()
             }
         }
         return result
@@ -537,9 +546,7 @@ object ExportEngine {
         }
 
         activeTransformer = null
-        if (exportError != null) {
-            throw exportError!!
-        }
+        exportError?.let { throw it }
     }
 
     private fun saveToGalleryMovies(context: Context, sourceFile: File, displayName: String): Uri? {

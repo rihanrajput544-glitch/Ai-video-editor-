@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
@@ -288,7 +289,7 @@ fun MultiTrackTimeline(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Icon(
-                                        imageVector = if (project.voiceoverConfig.muted) Icons.Filled.VolumeOff else Icons.Filled.GraphicEq,
+                                        imageVector = if (project.voiceoverConfig.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.Filled.GraphicEq,
                                         contentDescription = null,
                                         tint = VoiceoverGreen,
                                         modifier = Modifier.size(12.dp)
