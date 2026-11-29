@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">AutoEditor V2</string>
+    <string name="tagline">Sync your images to a voiceover, automatically.</string>
+    <string name="import_description">Name each image or video clip with the second it appears, then import them with your voiceover. Video clips can be trimmed, zoomed, and their sound mixed under the narration. Review everything below, then build the timeline. Everything runs on your device. Nothing is uploaded.</string>
+</resources>

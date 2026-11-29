@@ -1,0 +1,6 @@
+{
+  "name": "AutoEditor V2",
+  "description": "Local-first automatic video editor that syncs storyboard images and video clips to voiceover narration by filename timestamps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
