@@ -4,7 +4,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.media.MediaCodecList
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -12,11 +11,14 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.media3.common.C
 import androidx.media3.common.Effect
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Metadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.SpeedProvider
@@ -25,6 +27,10 @@ import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.muxer.BufferInfo
+import androidx.media3.muxer.Muxer
+import androidx.media3.muxer.SeekableMuxerOutput
+import androidx.media3.muxer.WebmMuxer
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -38,6 +44,8 @@ import com.example.model.MediaType
 import com.example.model.SubtitleCue
 import com.example.model.SubtitleStyle
 import com.example.model.TimelineClip
+import com.example.utils.TimeFormatter
+import com.google.common.collect.ImmutableList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -46,35 +54,100 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 @UnstableApi
 object ExportEngine {
+
+    private const val MIN_REQUIRED_FREE_BYTES = 32L * 1024L * 1024L // 32 MB safety floor
+    private const val STREAM_BUFFER_BYTES = 64 * 1024
+
+    enum class ExportStage(val label: String) {
+        IDLE("Ready to render"),
+        PREPARING_MEDIA("Preparing media"),
+        PROCESSING_AUDIO("Processing audio"),
+        RENDERING_VIDEO("Rendering video"),
+        ENCODING("Encoding"),
+        FINALIZING("Finalizing file"),
+        COMPLETED("Export completed"),
+        FAILED("Export failed"),
+        CANCELLED("Export cancelled")
+    }
 
     data class CodecSupportReport(
         val mp4H264Supported: Boolean,
         val aacSupported: Boolean,
         val webmVideoSupported: Boolean,
         val webmAudioSupported: Boolean,
+        val preferredWebmVideoMime: String? = null,
+        val preferredWebmAudioMime: String? = null,
         val webmExportSupported: Boolean,
         val webmLimitationReason: String?
+    ) {
+        val mp4ExportSupported: Boolean
+            get() = mp4H264Supported && aacSupported
+    }
+
+    data class VisualSegmentSpec(
+        val clip: TimelineClip?, // null indicates an inserted black-frame synchronization gap
+        val startMs: Long,
+        val endMs: Long,
+        val durationMs: Long
     )
+
+    sealed class SaveActionOutcome {
+        data class Saved(
+            val uri: Uri,
+            val locationLabel: String,
+            val bytesWritten: Long
+        ) : SaveActionOutcome()
+
+        data class NeedsDocumentPicker(
+            val suggestedFileName: String,
+            val mimeType: String,
+            val reason: String
+        ) : SaveActionOutcome()
+
+        data class Failed(val message: String) : SaveActionOutcome()
+    }
 
     data class ExportProgressState(
         val isExporting: Boolean = false,
+        val stage: ExportStage = ExportStage.IDLE,
         val progressPercent: Int = 0,
         val statusMessage: String = "",
         val estimatedRemainingSec: Int? = null,
+        val outputFileName: String? = null,
+        val outputFormat: ExportFormat? = null,
+        val outputDurationMs: Long = 0L,
         val outputUriString: String? = null,
         val outputFilePath: String? = null,
         val outputFileSizeBytes: Long = 0L,
+        val savedDownloadsUriString: String? = null,
+        val savedDownloadsLocation: String? = null,
+        val savedGalleryUriString: String? = null,
+        val savedGalleryLocation: String? = null,
+        val isSavingOrDownloading: Boolean = false,
         val errorMessage: String? = null
-    )
+    ) {
+        val hasRenderedVideo: Boolean
+            get() = !isExporting &&
+                stage == ExportStage.COMPLETED &&
+                outputFilePath != null &&
+                outputFileSizeBytes > 0L
+    }
 
     private val _state = MutableStateFlow(ExportProgressState())
     val state: StateFlow<ExportProgressState> = _state.asStateFlow()
@@ -89,36 +162,132 @@ object ExportEngine {
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         val encoders = codecs.filter { it.isEncoder }
 
-        val hasH264 = encoders.any { info -> info.supportedTypes.any { it.equals("video/avc", ignoreCase = true) } }
-        val hasAac = encoders.any { info -> info.supportedTypes.any { it.equals("audio/mp4a-latm", ignoreCase = true) } }
-        val hasVp8OrVp9 = encoders.any { info ->
-            info.supportedTypes.any {
-                it.equals("video/x-vnd.on2.vp8", ignoreCase = true) ||
-                    it.equals("video/x-vnd.on2.vp9", ignoreCase = true)
-            }
+        val hasH264 = encoders.any { info ->
+            info.supportedTypes.any { it.equals(MimeTypes.VIDEO_H264, ignoreCase = true) }
         }
-        val hasVorbisOrOpus = encoders.any { info ->
-            info.supportedTypes.any {
-                it.equals("audio/vorbis", ignoreCase = true) ||
-                    it.equals("audio/opus", ignoreCase = true)
-            }
+        val hasAac = encoders.any { info ->
+            info.supportedTypes.any { it.equals(MimeTypes.AUDIO_AAC, ignoreCase = true) }
+        }
+        val hasVp9 = encoders.any { info ->
+            info.supportedTypes.any { it.equals(MimeTypes.VIDEO_VP9, ignoreCase = true) }
+        }
+        val hasVp8 = encoders.any { info ->
+            info.supportedTypes.any { it.equals(MimeTypes.VIDEO_VP8, ignoreCase = true) }
+        }
+        val hasOpus = encoders.any { info ->
+            info.supportedTypes.any { it.equals(MimeTypes.AUDIO_OPUS, ignoreCase = true) }
+        }
+        val hasVorbis = encoders.any { info ->
+            info.supportedTypes.any { it.equals(MimeTypes.AUDIO_VORBIS, ignoreCase = true) }
         }
 
-        // Media3 Transformer natively produces MP4 containers; WebM requires standalone MediaMuxer + VP8/VP9 + Vorbis/Opus encoders
+        val webmVideoMime = when {
+            hasVp9 -> MimeTypes.VIDEO_VP9
+            hasVp8 -> MimeTypes.VIDEO_VP8
+            else -> null
+        }
+        val webmAudioMime = when {
+            hasOpus -> MimeTypes.AUDIO_OPUS
+            hasVorbis -> MimeTypes.AUDIO_VORBIS
+            else -> null
+        }
+        val webmSupported = webmVideoMime != null && webmAudioMime != null
+
         val webmReason = when {
-            !hasVp8OrVp9 -> "This device has no VP8/VP9 video encoder for WebM. Please use MP4 (H.264 / AAC)."
-            !hasVorbisOrOpus -> "This device lacks a local Vorbis/Opus audio encoder required for WebM audio muxing. Use MP4 (H.264 / AAC) for guaranteed audio+video sync."
-            else -> "Media3 hardware Transformer pipeline exports MP4 (H.264 / AAC) with full Ken Burns & subtitle overlay effects. Select MP4 for full-effect local export."
+            webmVideoMime == null ->
+                "This device has no local VP8/VP9 video encoder for WebM. MP4 (H.264 / AAC) will be used."
+            webmAudioMime == null ->
+                "This device lacks a local Opus/Vorbis audio encoder for WebM audio muxing. Use MP4 (H.264 / AAC)."
+            else -> null
         }
 
         return CodecSupportReport(
             mp4H264Supported = hasH264,
             aacSupported = hasAac,
-            webmVideoSupported = hasVp8OrVp9,
-            webmAudioSupported = hasVorbisOrOpus,
-            webmExportSupported = false, // Honesty: Media3 Transformer only outputs MP4 container
+            webmVideoSupported = webmVideoMime != null,
+            webmAudioSupported = webmAudioMime != null,
+            preferredWebmVideoMime = webmVideoMime,
+            preferredWebmAudioMime = webmAudioMime,
+            webmExportSupported = webmSupported,
             webmLimitationReason = webmReason
         )
+    }
+
+    fun resolveEffectiveFormat(
+        requested: ExportFormat,
+        report: CodecSupportReport
+    ): ExportFormat? {
+        return when (requested) {
+            ExportFormat.MP4_H264 -> when {
+                report.mp4ExportSupported -> ExportFormat.MP4_H264
+                report.webmExportSupported -> ExportFormat.WEBM
+                else -> null
+            }
+            ExportFormat.WEBM -> when {
+                report.webmExportSupported -> ExportFormat.WEBM
+                report.mp4ExportSupported -> ExportFormat.MP4_H264
+                else -> null
+            }
+        }
+    }
+
+    fun buildOutputFileName(projectName: String, format: ExportFormat): String {
+        val trimmed = projectName.trim()
+        val base = if (trimmed.isBlank() || trimmed.equals("Untitled Sync Project", ignoreCase = true)) {
+            "AutoEditor_Final_Video"
+        } else {
+            val cleaned = trimmed.replace(Regex("[^A-Za-z0-9_-]+"), "_")
+                .trim('_')
+                .take(40)
+            if (cleaned.isBlank()) "AutoEditor_Final_Video" else "AutoEditor_${cleaned}"
+        }
+        return "${base}.${format.extension}"
+    }
+
+    /**
+     * Converts timeline clips into a gap-free contiguous visual sequence whose total duration
+     * matches [totalDurationMs], inserting black-frame segments for any opening, intermediate,
+     * or trailing timeline gaps so audio and video remain synchronized end-to-end.
+     */
+    fun computeVisualSegments(
+        clips: List<TimelineClip>,
+        totalDurationMs: Long
+    ): List<VisualSegmentSpec> {
+        val sorted = clips.sortedBy { it.startMs }
+        val segments = mutableListOf<VisualSegmentSpec>()
+        var cursorMs = 0L
+
+        for (clip in sorted) {
+            val start = clip.startMs.coerceAtLeast(cursorMs)
+            if (start - cursorMs >= 34L) {
+                segments += VisualSegmentSpec(
+                    clip = null,
+                    startMs = cursorMs,
+                    endMs = start,
+                    durationMs = start - cursorMs
+                )
+            }
+            val end = clip.endMs.coerceAtLeast(start + 100L)
+            val dur = (end - start).coerceAtLeast(100L)
+            segments += VisualSegmentSpec(
+                clip = clip,
+                startMs = start,
+                endMs = start + dur,
+                durationMs = dur
+            )
+            cursorMs = start + dur
+        }
+
+        if (totalDurationMs > cursorMs + 34L) {
+            val gapDur = totalDurationMs - cursorMs
+            segments += VisualSegmentSpec(
+                clip = null,
+                startMs = cursorMs,
+                endMs = totalDurationMs,
+                durationMs = gapDur
+            )
+        }
+        return segments
     }
 
     fun resetState() {
@@ -134,7 +303,8 @@ object ExportEngine {
         }
         _state.value = _state.value.copy(
             isExporting = false,
-            statusMessage = "Export cancelled.",
+            stage = ExportStage.CANCELLED,
+            statusMessage = ExportStage.CANCELLED.label,
             estimatedRemainingSec = null
         )
     }
@@ -143,42 +313,66 @@ object ExportEngine {
         context: Context,
         project: AutoEditorProject
     ) {
-        val codecReport = probeCodecSupport()
-        if (project.exportConfig.format == ExportFormat.WEBM && !codecReport.webmExportSupported) {
-            _state.value = ExportProgressState(
-                isExporting = false,
-                errorMessage = codecReport.webmLimitationReason
-                    ?: "WebM container encoding is unsupported in the local Media3 pipeline. Please select MP4 (H.264 / AAC)."
-            )
-            return
-        }
-        if (!codecReport.mp4H264Supported || !codecReport.aacSupported) {
-            _state.value = ExportProgressState(
-                isExporting = false,
-                errorMessage = "Device is missing required H.264 or AAC local hardware/software encoders."
-            )
-            return
-        }
         if (project.timelineClips.isEmpty()) {
             _state.value = ExportProgressState(
                 isExporting = false,
+                stage = ExportStage.FAILED,
                 errorMessage = "Timeline is empty. Build a timeline before exporting."
+            )
+            return
+        }
+
+        val codecReport = probeCodecSupport()
+        val effectiveFormat = resolveEffectiveFormat(project.exportConfig.format, codecReport)
+        if (effectiveFormat == null) {
+            _state.value = ExportProgressState(
+                isExporting = false,
+                stage = ExportStage.FAILED,
+                errorMessage = "This device lacks both H.264/AAC (MP4) and VP8/VP9+Opus/Vorbis (WebM) local encoders."
+            )
+            return
+        }
+
+        val availableBytes = checkAvailableStorageBytes(context.filesDir)
+        if (availableBytes in 0 until MIN_REQUIRED_FREE_BYTES) {
+            _state.value = ExportProgressState(
+                isExporting = false,
+                stage = ExportStage.FAILED,
+                errorMessage = "Insufficient device storage (${TimeFormatter.formatFileSize(availableBytes)} free). Free at least 32 MB before rendering."
             )
             return
         }
 
         isCancelledFlag = false
         val startWallMs = System.currentTimeMillis()
+        val fellBackToWebm = project.exportConfig.format == ExportFormat.MP4_H264 &&
+            effectiveFormat == ExportFormat.WEBM
+        val fellBackToMp4 = project.exportConfig.format == ExportFormat.WEBM &&
+            effectiveFormat == ExportFormat.MP4_H264
+
+        val formatNotice = when {
+            fellBackToWebm -> "MP4 unavailable on device; using WebM fallback. "
+            fellBackToMp4 -> "WebM encoders unavailable on device; using MP4. "
+            else -> ""
+        }
+
         _state.value = ExportProgressState(
             isExporting = true,
-            progressPercent = 2,
-            statusMessage = "Preparing local render workspace..."
+            stage = ExportStage.PREPARING_MEDIA,
+            progressPercent = 3,
+            statusMessage = "${formatNotice}Preparing media workspace..."
         )
 
         val workDir = File(context.cacheDir, "export_work_${System.currentTimeMillis()}").apply { mkdirs() }
         val exportsDir = File(context.filesDir, "exports").apply { mkdirs() }
-        val safeTitle = project.name.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "AutoEditorV2" }
-        val outFile = File(exportsDir, "${safeTitle}_${System.currentTimeMillis()}.mp4")
+        // Clean older cached exports inside app private dir so storage stays lean
+        exportsDir.listFiles()?.forEach { existing ->
+            runCatching { existing.delete() }
+        }
+
+        val outputFileName = buildOutputFileName(project.name, effectiveFormat)
+        val internalTempName = "${outputFileName.substringBeforeLast('.')}_${System.currentTimeMillis()}.${effectiveFormat.extension}"
+        val outFile = File(exportsDir, internalTempName)
         val mixedWavFile = File(workDir, "mixed_audio.wav")
         val blackGapPng = File(workDir, "black_gap.png")
 
@@ -187,8 +381,9 @@ object ExportEngine {
 
             // Step 1: Mix all audio tracks locally (Voiceover + Music + SFX + Video Clip audio)
             _state.value = _state.value.copy(
-                progressPercent = 8,
-                statusMessage = "Mixing voiceover, music, SFX & video audio..."
+                stage = ExportStage.PROCESSING_AUDIO,
+                progressPercent = 10,
+                statusMessage = "${ExportStage.PROCESSING_AUDIO.label}: voiceover, music, SFX & video audio..."
             )
             val mixResult = LocalAudioMixer.mixProjectToWav(
                 context = context,
@@ -201,9 +396,12 @@ object ExportEngine {
             if (mixResult.isFailure) {
                 throw mixResult.exceptionOrNull() ?: IllegalStateException("Audio mixing failed")
             }
+            if (!mixedWavFile.exists() || mixedWavFile.length() <= 44L) {
+                throw IllegalStateException("Mixed audio track could not be generated.")
+            }
             if (isCancelledFlag) throw CancellationException("Export cancelled")
 
-            // Step 2: Create 64x64 solid black PNG for any black-gap clips
+            // Step 2: Build solid black frame for opening/intermediate/trailing timeline gaps
             withContext(Dispatchers.IO) {
                 val blackBmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
                 blackBmp.eraseColor(android.graphics.Color.BLACK)
@@ -213,21 +411,24 @@ object ExportEngine {
                 blackBmp.recycle()
             }
 
-            // Step 3: Build Media3 Composition
+            // Step 3: Render visual timeline & Media3 Composition
             _state.value = _state.value.copy(
+                stage = ExportStage.RENDERING_VIDEO,
                 progressPercent = 18,
-                statusMessage = "Building visual timeline & effects..."
+                statusMessage = "${ExportStage.RENDERING_VIDEO.label}: composing clips, Ken Burns & captions..."
             )
             val outW = project.exportConfig.resolvedWidth()
             val outH = project.exportConfig.resolvedHeight()
             val outFps = project.exportConfig.fps
             val viewportAspect = outW.toFloat() / outH.toFloat()
 
+            val segments = computeVisualSegments(project.timelineClips, totalDurationMs)
             val visualItems = withContext(Dispatchers.IO) {
                 buildVisualItems(
                     context = context,
-                    clips = project.timelineClips,
+                    segments = segments,
                     blackGapFile = blackGapPng,
+                    workDir = workDir,
                     viewportAspect = viewportAspect,
                     outW = outW,
                     outH = outH,
@@ -236,13 +437,10 @@ object ExportEngine {
             }
 
             val videoSequence = EditedMediaItemSequence.withVideoFrom(visualItems)
-
             val audioMediaItem = MediaItem.Builder()
                 .setUri(Uri.fromFile(mixedWavFile))
                 .build()
-            val editedAudioItem = EditedMediaItem.Builder(audioMediaItem)
-                .setDurationUs(totalDurationMs * 1000L)
-                .build()
+            val editedAudioItem = EditedMediaItem.Builder(audioMediaItem).build()
             val audioSequence = EditedMediaItemSequence.withAudioFrom(listOf(editedAudioItem))
 
             val compositionEffects = mutableListOf<Effect>()
@@ -270,57 +468,88 @@ object ExportEngine {
                 }
                 .build()
 
-            // Step 4: Execute Transformer on Main thread and poll progress
+            // Step 4: Execute Transformer on Main thread and poll real progress
             _state.value = _state.value.copy(
-                progressPercent = 22,
-                statusMessage = "Encoding ${outW}×${outH} @ ${outFps}fps MP4..."
+                stage = ExportStage.ENCODING,
+                progressPercent = 24,
+                statusMessage = "${ExportStage.ENCODING.label} ${outW}×${outH} @ ${outFps}fps ${effectiveFormat.extension.uppercase()}..."
             )
 
             runTransformerExport(
                 context = context,
                 composition = composition,
                 outputPath = outFile.absolutePath,
+                effectiveFormat = effectiveFormat,
+                codecReport = codecReport,
                 startWallMs = startWallMs
             )
 
             if (isCancelledFlag) throw CancellationException("Export cancelled")
 
-            // Step 5: Save copy into device Movies/AutoEditorV2 gallery via MediaStore (zero permissions on API 29+)
+            // Step 5: Finalize & validate playable output file
             _state.value = _state.value.copy(
-                progressPercent = 98,
-                statusMessage = "Saving to Movies/AutoEditorV2..."
+                stage = ExportStage.FINALIZING,
+                progressPercent = 96,
+                statusMessage = "${ExportStage.FINALIZING.label}: verifying output file..."
             )
-            val savedGalleryUri = withContext(Dispatchers.IO) {
-                saveToGalleryMovies(context, outFile, "${safeTitle}.mp4")
+
+            val verifiedDurationMs = withContext(Dispatchers.IO) {
+                verifyOutputVideoFile(outFile, totalDurationMs)
             }
 
-            val shareUri = savedGalleryUri ?: FileProvider.getUriForFile(
+            val savedGalleryUri = withContext(Dispatchers.IO) {
+                saveToMediaStoreMovies(context, outFile, outputFileName, effectiveFormat.mimeType)
+            }
+
+            val providerUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 outFile
             )
+            val primaryUri = savedGalleryUri ?: providerUri
+            val galleryLabel = if (savedGalleryUri != null) {
+                "Movies/AutoEditorV2/$outputFileName"
+            } else {
+                null
+            }
 
             _state.value = ExportProgressState(
                 isExporting = false,
+                stage = ExportStage.COMPLETED,
                 progressPercent = 100,
-                statusMessage = "Export complete!",
+                statusMessage = ExportStage.COMPLETED.label,
                 estimatedRemainingSec = 0,
-                outputUriString = shareUri.toString(),
+                outputFileName = outputFileName,
+                outputFormat = effectiveFormat,
+                outputDurationMs = verifiedDurationMs,
+                outputUriString = primaryUri.toString(),
                 outputFilePath = outFile.absolutePath,
                 outputFileSizeBytes = outFile.length(),
+                savedGalleryUriString = savedGalleryUri?.toString(),
+                savedGalleryLocation = galleryLabel,
                 errorMessage = null
             )
         } catch (ce: CancellationException) {
             runCatching { outFile.delete() }
             _state.value = _state.value.copy(
                 isExporting = false,
-                statusMessage = "Export cancelled.",
+                stage = ExportStage.CANCELLED,
+                statusMessage = ExportStage.CANCELLED.label,
                 estimatedRemainingSec = null
+            )
+        } catch (e: OutOfMemoryError) {
+            runCatching { outFile.delete() }
+            _state.value = _state.value.copy(
+                isExporting = false,
+                stage = ExportStage.FAILED,
+                estimatedRemainingSec = null,
+                errorMessage = "Device memory was exhausted during rendering. Try 720p resolution or trim very large clips."
             )
         } catch (e: Exception) {
             runCatching { outFile.delete() }
             _state.value = _state.value.copy(
                 isExporting = false,
+                stage = ExportStage.FAILED,
                 estimatedRemainingSec = null,
                 errorMessage = e.message ?: "Export failed due to an unexpected media error."
             )
@@ -329,27 +558,195 @@ object ExportEngine {
         }
     }
 
+    /**
+     * Downloads the already-rendered video into the device's public Downloads folder (API 29+)
+     * with zero storage permissions, or requests a system document picker on API < 29.
+     */
+    suspend fun downloadToDeviceDownloads(context: Context): SaveActionOutcome {
+        val snapshot = _state.value
+        val path = snapshot.outputFilePath
+        val fileName = snapshot.outputFileName
+        val format = snapshot.outputFormat ?: ExportFormat.MP4_H264
+        if (path.isNullOrBlank() || fileName.isNullOrBlank()) {
+            return SaveActionOutcome.Failed("No rendered video is available yet. Render the video first.")
+        }
+        val sourceFile = File(path)
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+            return SaveActionOutcome.Failed("Rendered video file is missing or empty. Please render again.")
+        }
+
+        _state.value = _state.value.copy(isSavingOrDownloading = true, errorMessage = null)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val result = withContext(Dispatchers.IO) {
+                    saveToMediaStoreDownloads(context, sourceFile, fileName, format.mimeType)
+                }
+                if (result != null) {
+                    val location = "Downloads/$fileName"
+                    _state.value = _state.value.copy(
+                        isSavingOrDownloading = false,
+                        savedDownloadsUriString = result.toString(),
+                        savedDownloadsLocation = location,
+                        outputUriString = result.toString()
+                    )
+                    SaveActionOutcome.Saved(result, location, sourceFile.length())
+                } else {
+                    _state.value = _state.value.copy(isSavingOrDownloading = false)
+                    SaveActionOutcome.NeedsDocumentPicker(
+                        suggestedFileName = fileName,
+                        mimeType = format.mimeType,
+                        reason = "Choose a destination folder to save $fileName."
+                    )
+                }
+            } else {
+                _state.value = _state.value.copy(isSavingOrDownloading = false)
+                SaveActionOutcome.NeedsDocumentPicker(
+                    suggestedFileName = fileName,
+                    mimeType = format.mimeType,
+                    reason = "Choose where to save $fileName on your device."
+                )
+            }
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(isSavingOrDownloading = false)
+            SaveActionOutcome.Failed(e.message ?: "Failed to save video to Downloads.")
+        }
+    }
+
+    /**
+     * Saves the rendered video to device Movies/AutoEditorV2 gallery (API 29+) or requests
+     * a system document picker on older Android releases.
+     */
+    suspend fun saveToDeviceGallery(context: Context): SaveActionOutcome {
+        val snapshot = _state.value
+        val path = snapshot.outputFilePath
+        val fileName = snapshot.outputFileName
+        val format = snapshot.outputFormat ?: ExportFormat.MP4_H264
+        if (path.isNullOrBlank() || fileName.isNullOrBlank()) {
+            return SaveActionOutcome.Failed("No rendered video is available yet. Render the video first.")
+        }
+        val sourceFile = File(path)
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+            return SaveActionOutcome.Failed("Rendered video file is missing or empty. Please render again.")
+        }
+
+        _state.value = _state.value.copy(isSavingOrDownloading = true, errorMessage = null)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val result = withContext(Dispatchers.IO) {
+                    saveToMediaStoreMovies(context, sourceFile, fileName, format.mimeType)
+                }
+                if (result != null) {
+                    val location = "Movies/AutoEditorV2/$fileName"
+                    _state.value = _state.value.copy(
+                        isSavingOrDownloading = false,
+                        savedGalleryUriString = result.toString(),
+                        savedGalleryLocation = location,
+                        outputUriString = result.toString()
+                    )
+                    SaveActionOutcome.Saved(result, location, sourceFile.length())
+                } else {
+                    _state.value = _state.value.copy(isSavingOrDownloading = false)
+                    SaveActionOutcome.NeedsDocumentPicker(
+                        suggestedFileName = fileName,
+                        mimeType = format.mimeType,
+                        reason = "Select a folder to save $fileName."
+                    )
+                }
+            } else {
+                _state.value = _state.value.copy(isSavingOrDownloading = false)
+                SaveActionOutcome.NeedsDocumentPicker(
+                    suggestedFileName = fileName,
+                    mimeType = format.mimeType,
+                    reason = "Select a folder to save $fileName."
+                )
+            }
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(isSavingOrDownloading = false)
+            SaveActionOutcome.Failed(e.message ?: "Failed to save video to Gallery.")
+        }
+    }
+
+    /**
+     * Streams the rendered video directly into a user-selected SAF destination URI (zero memory spikes).
+     */
+    suspend fun saveToCustomUri(context: Context, destinationUri: Uri): SaveActionOutcome {
+        val snapshot = _state.value
+        val path = snapshot.outputFilePath
+        val fileName = snapshot.outputFileName ?: "AutoEditor_Final_Video.mp4"
+        if (path.isNullOrBlank()) {
+            return SaveActionOutcome.Failed("No rendered video is available to save.")
+        }
+        val sourceFile = File(path)
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+            return SaveActionOutcome.Failed("Rendered video file is missing or empty.")
+        }
+
+        _state.value = _state.value.copy(isSavingOrDownloading = true, errorMessage = null)
+        return try {
+            val bytesWritten = withContext(Dispatchers.IO) {
+                context.contentResolver.openOutputStream(destinationUri)?.use { rawOut ->
+                    BufferedOutputStream(rawOut, STREAM_BUFFER_BYTES).use { out ->
+                        FileInputStream(sourceFile).use { input ->
+                            val buf = ByteArray(STREAM_BUFFER_BYTES)
+                            var total = 0L
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                                total += read
+                            }
+                            out.flush()
+                            total
+                        }
+                    }
+                } ?: throw IllegalStateException("Could not open selected destination for writing.")
+            }
+
+            if (bytesWritten <= 0L) {
+                throw IllegalStateException("Zero bytes were written to the destination file.")
+            }
+
+            val resolvedName = MediaMetadataHelper.queryUriInfo(context, destinationUri).displayName
+                .ifBlank { fileName }
+            _state.value = _state.value.copy(
+                isSavingOrDownloading = false,
+                savedDownloadsUriString = destinationUri.toString(),
+                savedDownloadsLocation = resolvedName,
+                outputUriString = destinationUri.toString()
+            )
+            SaveActionOutcome.Saved(destinationUri, resolvedName, bytesWritten)
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(isSavingOrDownloading = false)
+            SaveActionOutcome.Failed(
+                e.message ?: "Could not save video to selected location. Check free storage space."
+            )
+        }
+    }
+
     private fun buildVisualItems(
         context: Context,
-        clips: List<TimelineClip>,
+        segments: List<VisualSegmentSpec>,
         blackGapFile: File,
+        workDir: File,
         viewportAspect: Float,
         outW: Int,
         outH: Int,
         outFps: Int
     ): List<EditedMediaItem> {
         val result = mutableListOf<EditedMediaItem>()
-        val presentationEffect = Presentation.createForWidthAndHeight(
+        val stretchPresentation = Presentation.createForWidthAndHeight(
             outW,
             outH,
-            Presentation.LAYOUT_SCALE_TO_FIT
+            Presentation.LAYOUT_STRETCH_TO_FIT
         )
 
-        for (clip in clips) {
-            val clipDurationMs = clip.durationMs.coerceAtLeast(100L)
+        var imageCounter = 0
+        for (segment in segments) {
+            val clip = segment.clip
+            val clipDurationMs = segment.durationMs.coerceAtLeast(100L)
             val clipDurationUs = clipDurationMs * 1000L
 
-            if (clip.isBlackGap) {
+            if (clip == null || clip.isBlackGap) {
                 val item = MediaItem.Builder()
                     .setUri(Uri.fromFile(blackGapFile))
                     .setImageDurationMs(clipDurationMs)
@@ -359,20 +756,25 @@ object ExportEngine {
                     .setEffects(
                         androidx.media3.transformer.Effects(
                             emptyList(),
-                            listOf(presentationEffect)
+                            listOf(stretchPresentation)
                         )
                     )
                     .build()
                 continue
             }
 
-            val sourceUri = Uri.parse(clip.uriString)
-            val sourceAspect = probeSourceAspect(context, sourceUri, clip.mediaType, viewportAspect)
+            val rawUri = Uri.parse(clip.uriString)
+            val normalizedImageUri = if (clip.mediaType == MediaType.IMAGE) {
+                normalizeOversizedImageIfNeeded(context, rawUri, workDir, imageCounter++, maxDim = max(2560, max(outW, outH) * 2))
+            } else {
+                rawUri
+            }
+            val sourceAspect = probeSourceAspect(context, normalizedImageUri, clip.mediaType, viewportAspect)
             val transformEffect = createClipMatrixEffect(clip, clipDurationUs, viewportAspect, sourceAspect)
 
             if (clip.mediaType == MediaType.IMAGE) {
                 val item = MediaItem.Builder()
-                    .setUri(sourceUri)
+                    .setUri(normalizedImageUri)
                     .setImageDurationMs(clipDurationMs)
                     .build()
                 result += EditedMediaItem.Builder(item)
@@ -380,16 +782,22 @@ object ExportEngine {
                     .setEffects(
                         androidx.media3.transformer.Effects(
                             emptyList(),
-                            listOf(transformEffect, presentationEffect)
+                            // Presentation first establishes exact outW x outH viewport; MatrixTransformation applies Fit/Fill + Ken Burns in viewport NDC
+                            listOf(stretchPresentation, transformEffect)
                         )
                     )
                     .build()
             } else {
+                val safeSpeed = clip.speed.coerceIn(0.25f, 4.0f)
                 val trimStart = clip.trimStartMs.coerceAtLeast(0L)
-                val maxSource = clip.sourceDurationMs.takeIf { it > 0L } ?: (trimStart + clipDurationMs)
-                val trimEnd = clip.trimEndMs.coerceIn(trimStart + 100L, maxSource)
+                val maxSource = clip.sourceDurationMs.takeIf { it > 0L }
+                    ?: (trimStart + (clipDurationMs * safeSpeed).roundToLong())
+                val slotSourceWindowMs = (clipDurationMs * safeSpeed).roundToLong().coerceAtLeast(100L)
+                val requestedEnd = min(clip.trimEndMs.coerceAtLeast(trimStart + 100L), trimStart + slotSourceWindowMs)
+                val trimEnd = requestedEnd.coerceIn(trimStart + 100L, maxSource.coerceAtLeast(trimStart + 100L))
+
                 val item = MediaItem.Builder()
-                    .setUri(sourceUri)
+                    .setUri(rawUri)
                     .setClippingConfiguration(
                         MediaItem.ClippingConfiguration.Builder()
                             .setStartPositionMs(trimStart)
@@ -399,8 +807,8 @@ object ExportEngine {
                     .build()
 
                 val videoEffects = mutableListOf<Effect>(
-                    transformEffect,
-                    presentationEffect
+                    stretchPresentation,
+                    transformEffect
                 )
 
                 val builder = EditedMediaItem.Builder(item)
@@ -411,20 +819,76 @@ object ExportEngine {
                             videoEffects
                         )
                     )
-                if (abs(clip.speed - 1.0f) > 0.01f) {
-                    val speedValue = clip.speed.coerceIn(0.25f, 4.0f)
+                if (abs(safeSpeed - 1.0f) > 0.01f) {
                     builder.setSpeed(
                         object : SpeedProvider {
-                            override fun getSpeed(presentationTimeUs: Long): Float = speedValue
+                            override fun getSpeed(presentationTimeUs: Long): Float = safeSpeed
                             override fun getNextSpeedChangeTimeUs(presentationTimeUs: Long): Long = C.TIME_UNSET
                         }
                     )
                 }
 
                 result += builder.build()
+
+                // If trimmed source was shorter than timeline slot, pad remainder cleanly so A/V stay synced
+                val actualPlayedMs = ((trimEnd - trimStart) / safeSpeed).roundToLong()
+                if (clipDurationMs - actualPlayedMs >= 34L) {
+                    val padMs = clipDurationMs - actualPlayedMs
+                    val padItem = MediaItem.Builder()
+                        .setUri(Uri.fromFile(blackGapFile))
+                        .setImageDurationMs(padMs)
+                        .build()
+                    result += EditedMediaItem.Builder(padItem)
+                        .setFrameRate(outFps)
+                        .setEffects(
+                            androidx.media3.transformer.Effects(
+                                emptyList(),
+                                listOf(stretchPresentation)
+                            )
+                        )
+                        .build()
+                }
             }
         }
         return result
+    }
+
+    private fun normalizeOversizedImageIfNeeded(
+        context: Context,
+        uri: Uri,
+        workDir: File,
+        index: Int,
+        maxDim: Int
+    ): Uri {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return uri
+            if (bounds.outWidth <= maxDim && bounds.outHeight <= maxDim) return uri
+
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: return uri
+
+            val normalizedFile = File(workDir, "norm_img_$index.png")
+            FileOutputStream(normalizedFile).use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+            }
+            bmp.recycle()
+            Uri.fromFile(normalizedFile)
+        } catch (_: Exception) {
+            uri
+        }
     }
 
     private fun createClipMatrixEffect(
@@ -489,17 +953,19 @@ object ExportEngine {
         context: Context,
         composition: Composition,
         outputPath: String,
+        effectiveFormat: ExportFormat,
+        codecReport: CodecSupportReport,
         startWallMs: Long
     ) {
         val mainHandler = Handler(Looper.getMainLooper())
-        var finished = false
-        var exportError: Throwable? = null
+        val finished = AtomicBoolean(false)
+        val exportError = AtomicReference<Throwable?>(null)
 
         val transformer = suspendCancellableCoroutine<Transformer> { cont ->
             mainHandler.post {
                 val listener = object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, result: ExportResult) {
-                        finished = true
+                        finished.set(true)
                     }
 
                     override fun onError(
@@ -507,15 +973,27 @@ object ExportEngine {
                         result: ExportResult,
                         exception: ExportException
                     ) {
-                        exportError = exception
-                        finished = true
+                        exportError.set(exception)
+                        finished.set(true)
                     }
                 }
-                val t = Transformer.Builder(context)
-                    .setVideoMimeType(MimeTypes.VIDEO_H264)
-                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                val builder = Transformer.Builder(context)
                     .addListener(listener)
-                    .build()
+
+                if (effectiveFormat == ExportFormat.WEBM) {
+                    val vMime = codecReport.preferredWebmVideoMime ?: MimeTypes.VIDEO_VP8
+                    val aMime = codecReport.preferredWebmAudioMime ?: MimeTypes.AUDIO_OPUS
+                    builder
+                        .setVideoMimeType(vMime)
+                        .setAudioMimeType(aMime)
+                        .setMuxerFactory(WebmMuxerFactory(vMime, aMime))
+                } else {
+                    builder
+                        .setVideoMimeType(MimeTypes.VIDEO_H264)
+                        .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                }
+
+                val t = builder.build()
                 activeTransformer = t
                 t.start(composition, outputPath)
                 if (cont.isActive) cont.resume(t)
@@ -523,21 +1001,22 @@ object ExportEngine {
         }
 
         val progressHolder = ProgressHolder()
-        while (!finished && !isCancelledFlag) {
+        while (!finished.get() && !isCancelledFlag) {
             delay(250L)
             mainHandler.post {
-                if (!finished && !isCancelledFlag) {
+                if (!finished.get() && !isCancelledFlag) {
                     val stateInt = transformer.getProgress(progressHolder)
                     if (stateInt == Transformer.PROGRESS_STATE_AVAILABLE) {
                         val rawPct = progressHolder.progress.coerceIn(0, 100)
-                        val overallPct = (22 + (rawPct * 0.74f)).roundToInt().coerceIn(22, 96)
+                        val overallPct = (24 + (rawPct * 0.71f)).roundToInt().coerceIn(24, 95)
                         val elapsedSec = ((System.currentTimeMillis() - startWallMs) / 1000.0)
                         val etaSec = if (rawPct >= 5) {
                             ((elapsedSec * (100 - rawPct)) / rawPct.toDouble()).roundToInt().coerceAtLeast(1)
                         } else null
                         _state.value = _state.value.copy(
+                            stage = ExportStage.ENCODING,
                             progressPercent = overallPct,
-                            statusMessage = "Rendering & encoding video ($rawPct%)...",
+                            statusMessage = "${ExportStage.ENCODING.label} ${effectiveFormat.extension.uppercase()} ($rawPct%)...",
                             estimatedRemainingSec = etaSec
                         )
                     }
@@ -546,36 +1025,152 @@ object ExportEngine {
         }
 
         activeTransformer = null
-        exportError?.let { throw it }
+        exportError.get()?.let { throw it }
     }
 
-    private fun saveToGalleryMovies(context: Context, sourceFile: File, displayName: String): Uri? {
-        if (!sourceFile.exists()) return null
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    private fun verifyOutputVideoFile(outFile: File, expectedDurationMs: Long): Long {
+        if (!outFile.exists() || outFile.length() <= 0L) {
+            throw IllegalStateException("Rendered output file was not produced or is 0 bytes.")
+        }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(outFile.absolutePath)
+            val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            if (!hasVideo.equals("yes", ignoreCase = true) && durationMs <= 0L) {
+                throw IllegalStateException("Rendered file does not contain a valid playable video stream.")
+            }
+            if (durationMs > 0L) durationMs else expectedDurationMs
+        } catch (e: Exception) {
+            if (e is IllegalStateException) throw e
+            expectedDurationMs
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun checkAvailableStorageBytes(dir: File): Long {
+        return try {
+            val stat = StatFs(dir.absolutePath)
+            stat.availableBytes
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
+    private fun saveToMediaStoreMovies(
+        context: Context,
+        sourceFile: File,
+        displayName: String,
+        mimeType: String
+    ): Uri? {
+        if (!sourceFile.exists() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/AutoEditorV2")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
             try {
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/AutoEditorV2")
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
-                }
-                val resolver = context.contentResolver
-                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: return null
-                resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(sourceFile).use { input ->
-                        input.copyTo(out)
-                    }
-                }
+                streamFileToUri(context, sourceFile, uri)
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
                 uri
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
                 null
             }
-        } else {
+        } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun saveToMediaStoreDownloads(
+        context: Context,
+        sourceFile: File,
+        displayName: String,
+        mimeType: String
+    ): Uri? {
+        if (!sourceFile.exists() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+            try {
+                streamFileToUri(context, sourceFile, uri)
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun streamFileToUri(context: Context, sourceFile: File, destUri: Uri) {
+        context.contentResolver.openOutputStream(destUri)?.use { rawOut ->
+            BufferedOutputStream(rawOut, STREAM_BUFFER_BYTES).use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                    }
+                    out.flush()
+                }
+            }
+        } ?: throw IllegalStateException("Could not open output stream for $destUri")
+    }
+
+    private class WebmMuxerFactory(
+        private val videoMimeType: String,
+        private val audioMimeType: String
+    ) : Muxer.Factory {
+
+        override fun create(path: String): Muxer {
+            val delegate = WebmMuxer.Builder(SeekableMuxerOutput.of(path)).build()
+            return object : Muxer {
+                override fun addTrack(format: Format): Int = delegate.addTrack(format)
+
+                override fun writeSampleData(
+                    trackIndex: Int,
+                    byteBuffer: ByteBuffer,
+                    bufferInfo: BufferInfo
+                ) {
+                    delegate.writeSampleData(trackIndex, byteBuffer, bufferInfo)
+                }
+
+                override fun addMetadataEntry(metadataEntry: Metadata.Entry) {
+                    // WebmMuxer throws UnsupportedOperationException on metadata; ignore cleanly for Transformer
+                }
+
+                override fun close() {
+                    delegate.close()
+                }
+            }
+        }
+
+        override fun getSupportedSampleMimeTypes(trackType: Int): ImmutableList<String> {
+            return when (trackType) {
+                C.TRACK_TYPE_VIDEO -> ImmutableList.of(videoMimeType, MimeTypes.VIDEO_VP9, MimeTypes.VIDEO_VP8)
+                C.TRACK_TYPE_AUDIO -> ImmutableList.of(audioMimeType, MimeTypes.AUDIO_OPUS, MimeTypes.AUDIO_VORBIS)
+                else -> ImmutableList.of()
+            }
         }
     }
 
@@ -599,10 +1194,10 @@ object ExportEngine {
             val activeCue = sortedCues.firstOrNull { timeMs in it.startMs..it.endMs }
                 ?: return emptyBitmap
 
-            if (activeCue.id == cachedCueId && cachedBitmap != null) {
-                return cachedBitmap!!
+            val existing = cachedBitmap
+            if (activeCue.id == cachedCueId && existing != null && !existing.isRecycled) {
+                return existing
             }
-            cachedBitmap?.let { if (!it.isRecycled) it.recycle() }
             val rendered = SubtitleBitmapRenderer.renderCueToBitmap(
                 context = context,
                 cue = activeCue,
@@ -613,6 +1208,15 @@ object ExportEngine {
             cachedCueId = activeCue.id
             cachedBitmap = rendered
             return rendered
+        }
+
+        override fun release() {
+            super.release()
+            cachedBitmap?.let { if (!it.isRecycled) it.recycle() }
+            cachedBitmap = null
+            if (!emptyBitmap.isRecycled) {
+                emptyBitmap.recycle()
+            }
         }
     }
 }

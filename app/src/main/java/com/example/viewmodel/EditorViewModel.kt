@@ -998,4 +998,69 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun clearExportResult() {
         ExportEngine.resetState()
     }
+
+    fun downloadRenderedVideo(onNeedsPicker: (suggestedName: String, mimeType: String) -> Unit) {
+        viewModelScope.launch {
+            when (val outcome = ExportEngine.downloadToDeviceDownloads(appContext)) {
+                is ExportEngine.SaveActionOutcome.Saved -> {
+                    _uiState.update {
+                        it.copy(
+                            statusBannerMessage = "Downloaded to ${outcome.locationLabel} (${TimeFormatter.formatFileSize(outcome.bytesWritten)}).",
+                            errorBannerMessage = null
+                        )
+                    }
+                }
+                is ExportEngine.SaveActionOutcome.NeedsDocumentPicker -> {
+                    onNeedsPicker(outcome.suggestedFileName, outcome.mimeType)
+                }
+                is ExportEngine.SaveActionOutcome.Failed -> {
+                    _uiState.update { it.copy(errorBannerMessage = outcome.message) }
+                }
+            }
+        }
+    }
+
+    fun saveRenderedVideoToGallery(onNeedsPicker: (suggestedName: String, mimeType: String) -> Unit) {
+        viewModelScope.launch {
+            when (val outcome = ExportEngine.saveToDeviceGallery(appContext)) {
+                is ExportEngine.SaveActionOutcome.Saved -> {
+                    _uiState.update {
+                        it.copy(
+                            statusBannerMessage = "Saved video to ${outcome.locationLabel} (${TimeFormatter.formatFileSize(outcome.bytesWritten)}).",
+                            errorBannerMessage = null
+                        )
+                    }
+                }
+                is ExportEngine.SaveActionOutcome.NeedsDocumentPicker -> {
+                    onNeedsPicker(outcome.suggestedFileName, outcome.mimeType)
+                }
+                is ExportEngine.SaveActionOutcome.Failed -> {
+                    _uiState.update { it.copy(errorBannerMessage = outcome.message) }
+                }
+            }
+        }
+    }
+
+    fun saveRenderedVideoToUri(destinationUri: Uri) {
+        viewModelScope.launch {
+            when (val outcome = ExportEngine.saveToCustomUri(appContext, destinationUri)) {
+                is ExportEngine.SaveActionOutcome.Saved -> {
+                    _uiState.update {
+                        it.copy(
+                            statusBannerMessage = "Video saved as ${outcome.locationLabel} (${TimeFormatter.formatFileSize(outcome.bytesWritten)}).",
+                            errorBannerMessage = null
+                        )
+                    }
+                }
+                is ExportEngine.SaveActionOutcome.NeedsDocumentPicker -> Unit
+                is ExportEngine.SaveActionOutcome.Failed -> {
+                    _uiState.update { it.copy(errorBannerMessage = outcome.message) }
+                }
+            }
+        }
+    }
+
+    fun reportExportError(message: String) {
+        _uiState.update { it.copy(errorBannerMessage = message) }
+    }
 }

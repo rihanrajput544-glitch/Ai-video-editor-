@@ -378,6 +378,10 @@ private fun WorkspaceInspectorBody(
                 onUpdateExportConfig = viewModel::updateExportConfig,
                 onStartExport = viewModel::startExport,
                 onCancelExport = viewModel::cancelExport,
+                onDownloadVideo = viewModel::downloadRenderedVideo,
+                onSaveVideo = viewModel::saveRenderedVideoToGallery,
+                onSaveVideoToUri = viewModel::saveRenderedVideoToUri,
+                onReportExportError = viewModel::reportExportError,
                 onClearExportResult = viewModel::clearExportResult
             )
         }

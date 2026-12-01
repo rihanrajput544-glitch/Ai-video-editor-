@@ -1,5 +1,8 @@
 package com.example
 
+import com.example.engine.ExportEngine
+import com.example.engine.TimelineGenerator
+import com.example.engine.TimestampParser
 import com.example.model.AspectRatioPreset
 import com.example.model.AutoEditorProject
 import com.example.model.ExportConfig
@@ -7,7 +10,9 @@ import com.example.model.ExportFormat
 import com.example.model.ExportResolutionPreset
 import com.example.model.MediaType
 import com.example.model.MusicTrackConfig
+import com.example.model.ProjectSettings
 import com.example.model.SfxClip
+import com.example.model.StoryboardAsset
 import com.example.model.SubtitleCue
 import com.example.model.TimelineClip
 import com.example.model.VoiceoverAsset
@@ -105,5 +110,119 @@ class ProjectSerializationAndExportTest {
         assertEquals("01:15", TimeFormatter.formatTimestamp(75_000L, includeTenths = false))
         assertEquals("01:15.4", TimeFormatter.formatTimestamp(75_400L, includeTenths = true))
         assertEquals("00:02:30,500", TimeFormatter.formatSrtTimestamp(150_500L))
+    }
+
+    @Test
+    fun `buildOutputFileName creates clean MP4 and WebM filenames`() {
+        assertEquals(
+            "AutoEditor_Final_Video.mp4",
+            ExportEngine.buildOutputFileName("Untitled Sync Project", ExportFormat.MP4_H264)
+        )
+        assertEquals(
+            "AutoEditor_Product_Demo_1.mp4",
+            ExportEngine.buildOutputFileName("Product Demo #1!", ExportFormat.MP4_H264)
+        )
+        assertEquals(
+            "AutoEditor_Final_Video.webm",
+            ExportEngine.buildOutputFileName("   ", ExportFormat.WEBM)
+        )
+    }
+
+    @Test
+    fun `resolveEffectiveFormat uses MP4 when supported and falls back to WebM if unavailable`() {
+        val bothSupported = ExportEngine.CodecSupportReport(
+            mp4H264Supported = true,
+            aacSupported = true,
+            webmVideoSupported = true,
+            webmAudioSupported = true,
+            webmExportSupported = true,
+            webmLimitationReason = null
+        )
+        assertEquals(ExportFormat.MP4_H264, ExportEngine.resolveEffectiveFormat(ExportFormat.MP4_H264, bothSupported))
+        assertEquals(ExportFormat.WEBM, ExportEngine.resolveEffectiveFormat(ExportFormat.WEBM, bothSupported))
+
+        val onlyWebmSupported = bothSupported.copy(mp4H264Supported = false)
+        assertEquals(ExportFormat.WEBM, ExportEngine.resolveEffectiveFormat(ExportFormat.MP4_H264, onlyWebmSupported))
+
+        val onlyMp4Supported = bothSupported.copy(webmVideoSupported = false, webmExportSupported = false)
+        assertEquals(ExportFormat.MP4_H264, ExportEngine.resolveEffectiveFormat(ExportFormat.WEBM, onlyMp4Supported))
+
+        val noneSupported = onlyMp4Supported.copy(mp4H264Supported = false)
+        assertNull(ExportEngine.resolveEffectiveFormat(ExportFormat.MP4_H264, noneSupported))
+    }
+
+    @Test
+    fun `computeVisualSegments synchronizes three storyboard images and fills timeline gaps`() {
+        val assets = listOf(
+            StoryboardAsset(
+                id = "1",
+                uriString = "content://0-00.png",
+                displayName = "0-00.png",
+                mediaType = MediaType.IMAGE,
+                detectedTimestampMs = (TimestampParser.parseFilename("0-00.png") as TimestampParser.ParseOutcome.Success).timestampMs
+            ),
+            StoryboardAsset(
+                id = "2",
+                uriString = "content://0-04.jpg",
+                displayName = "0-04.jpg",
+                mediaType = MediaType.IMAGE,
+                detectedTimestampMs = (TimestampParser.parseFilename("0-04.jpg") as TimestampParser.ParseOutcome.Success).timestampMs
+            ),
+            StoryboardAsset(
+                id = "3",
+                uriString = "content://0-09.webp",
+                displayName = "0-09.webp",
+                mediaType = MediaType.IMAGE,
+                detectedTimestampMs = (TimestampParser.parseFilename("0-09.webp") as TimestampParser.ParseOutcome.Success).timestampMs
+            )
+        )
+        val generated = TimelineGenerator.generate(assets, voiceoverDurationMs = 15_000L, settings = ProjectSettings())
+        assertEquals(3, generated.clips.size)
+
+        // Simulate an intermediate non-ripple gap by dropping the middle clip and extending total duration
+        val gappedClips = listOf(generated.clips[0], generated.clips[2])
+        val segments = ExportEngine.computeVisualSegments(gappedClips, totalDurationMs = 16_000L)
+
+        // Should contain: clip1 (0..4000), black gap (4000..9000), clip3 (9000..15000), trailing black gap (15000..16000)
+        assertEquals(4, segments.size)
+        assertEquals(4_000L, segments[0].durationMs)
+        assertNull(segments[1].clip)
+        assertEquals(5_000L, segments[1].durationMs)
+        assertEquals(6_000L, segments[2].durationMs)
+        assertNull(segments[3].clip)
+        assertEquals(1_000L, segments[3].durationMs)
+        assertEquals(16_000L, segments.sumOf { it.durationMs })
+    }
+
+    @Test
+    fun `ExportProgressState enables download and save only after verified completed render`() {
+        val initial = ExportEngine.ExportProgressState()
+        assertFalse(initial.hasRenderedVideo)
+
+        val exporting = initial.copy(
+            isExporting = true,
+            stage = ExportEngine.ExportStage.ENCODING,
+            progressPercent = 65
+        )
+        assertFalse(exporting.hasRenderedVideo)
+
+        val failed = initial.copy(
+            isExporting = false,
+            stage = ExportEngine.ExportStage.FAILED,
+            errorMessage = "Insufficient space"
+        )
+        assertFalse(failed.hasRenderedVideo)
+
+        val completed = ExportEngine.ExportProgressState(
+            isExporting = false,
+            stage = ExportEngine.ExportStage.COMPLETED,
+            progressPercent = 100,
+            outputFileName = "AutoEditor_Final_Video.mp4",
+            outputFilePath = "/data/user/0/com.example/files/exports/out.mp4",
+            outputFileSizeBytes = 2_450_000L,
+            outputDurationMs = 15_000L,
+            outputUriString = "content://media/external/video/123"
+        )
+        assertTrue(completed.hasRenderedVideo)
     }
 }

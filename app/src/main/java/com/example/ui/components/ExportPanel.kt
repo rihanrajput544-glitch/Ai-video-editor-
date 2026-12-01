@@ -2,6 +2,8 @@ package com.example.ui.components
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,8 +22,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -32,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +48,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.media3.common.util.UnstableApi
 import com.example.engine.ExportEngine
 import com.example.model.ExportConfig
 import com.example.model.ExportFormat
@@ -59,6 +66,7 @@ import com.example.ui.theme.TextSecondary
 import com.example.utils.TimeFormatter
 import com.example.viewmodel.EditorUiState
 
+@UnstableApi
 @Composable
 fun ExportPanel(
     uiState: EditorUiState,
@@ -66,12 +74,40 @@ fun ExportPanel(
     onUpdateExportConfig: ((ExportConfig) -> ExportConfig) -> Unit,
     onStartExport: () -> Unit,
     onCancelExport: () -> Unit,
+    onDownloadVideo: (onNeedsPicker: (String, String) -> Unit) -> Unit,
+    onSaveVideo: (onNeedsPicker: (String, String) -> Unit) -> Unit,
+    onSaveVideoToUri: (Uri) -> Unit,
+    onReportExportError: (String) -> Unit,
     onClearExportResult: () -> Unit
 ) {
     val context = LocalContext.current
     val cfg = uiState.project.exportConfig
     val codecs = uiState.codecReport
     val fpsOptions = listOf(24, 30, 60)
+
+    val mp4CreateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4")
+    ) { destUri ->
+        if (destUri != null) {
+            onSaveVideoToUri(destUri)
+        }
+    }
+
+    val webmCreateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/webm")
+    ) { destUri ->
+        if (destUri != null) {
+            onSaveVideoToUri(destUri)
+        }
+    }
+
+    val launchDocumentSaver: (String, String) -> Unit = { suggestedName, mimeType ->
+        if (mimeType.contains("webm", ignoreCase = true)) {
+            webmCreateLauncher.launch(suggestedName)
+        } else {
+            mp4CreateLauncher.launch(suggestedName)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -129,21 +165,42 @@ fun ExportPanel(
                     Icon(Icons.Filled.Warning, contentDescription = null, tint = StatusWarning, modifier = Modifier.size(18.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = codecs.webmLimitationReason ?: "WebM container encoding is unavailable on this device.",
+                            text = codecs.webmLimitationReason
+                                ?: "WebM encoders unavailable on this device. Rendering will automatically use MP4 (H.264 / AAC).",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary
                         )
-                        OutlinedButton(
-                            onClick = { onUpdateExportConfig { it.copy(format = ExportFormat.MP4_H264) } }
-                        ) {
-                            Text("Switch to MP4 (H.264 / AAC)")
+                        if (codecs.mp4ExportSupported) {
+                            OutlinedButton(
+                                onClick = { onUpdateExportConfig { it.copy(format = ExportFormat.MP4_H264) } }
+                            ) {
+                                Text("Switch to MP4 (H.264 / AAC)")
+                            }
                         }
                     }
+                }
+            } else if (cfg.format == ExportFormat.MP4_H264 && !codecs.mp4ExportSupported && codecs.webmExportSupported) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF2B200B))
+                        .border(1.dp, StatusWarning.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Filled.Warning, contentDescription = null, tint = StatusWarning, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "H.264/AAC encoders are unavailable on this device; export will automatically fall back to WebM.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary
+                    )
                 }
             }
         }
 
-        // Resolution selector
+        // Resolution & FPS selector
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -235,7 +292,7 @@ fun ExportPanel(
             }
         }
 
-        // Export Summary & Progress
+        // Output summary banner
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -253,6 +310,7 @@ fun ExportPanel(
             )
         }
 
+        // Export Controls & Real-Time Progress
         if (exportState.isExporting) {
             Column(
                 modifier = Modifier
@@ -265,23 +323,31 @@ fun ExportPanel(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = exportState.statusMessage,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = TextPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = exportState.stage.label,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = AccentBlue
+                        )
+                        Text(
+                            text = exportState.statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary
+                        )
+                    }
                     Text(
                         text = "${exportState.progressPercent}%",
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = AccentBlue
                     )
                 }
                 LinearProgressIndicator(
-                    progress = { exportState.progressPercent / 100f },
+                    progress = { (exportState.progressPercent / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                     color = AccentBlue
                 )
@@ -295,7 +361,10 @@ fun ExportPanel(
                 OutlinedButton(
                     onClick = onCancelExport,
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusError),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("cancel_export_button")
                 ) {
                     Icon(Icons.Filled.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
@@ -309,11 +378,45 @@ fun ExportPanel(
                 colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
                     .testTag("start_export_button")
             ) {
-                Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.MovieCreation, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Render & Export Video")
+                Text("Render Video")
+            }
+        }
+
+        // Dedicated Download & Save Video controls (disabled until render completes)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { onDownloadVideo(launchDocumentSaver) },
+                enabled = exportState.hasRenderedVideo && !exportState.isSavingOrDownloading,
+                colors = ButtonDefaults.buttonColors(containerColor = StatusSuccess),
+                modifier = Modifier
+                    .weight(1f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("download_video_button")
+            ) {
+                Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (exportState.isSavingOrDownloading) "Saving..." else "Download Video")
+            }
+
+            OutlinedButton(
+                onClick = { onSaveVideo(launchDocumentSaver) },
+                enabled = exportState.hasRenderedVideo && !exportState.isSavingOrDownloading,
+                modifier = Modifier
+                    .weight(1f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("save_video_button")
+            ) {
+                Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Save Video")
             }
         }
 
@@ -338,8 +441,11 @@ fun ExportPanel(
             }
         }
 
-        if (exportState.outputUriString != null) {
+        if (exportState.hasRenderedVideo && exportState.outputUriString != null) {
             val outUri = Uri.parse(exportState.outputUriString)
+            val mimeType = exportState.outputFormat?.mimeType ?: "video/mp4"
+            val displayName = exportState.outputFileName ?: "AutoEditor_Final_Video.mp4"
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -352,27 +458,58 @@ fun ExportPanel(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = StatusSuccess)
                     Text(
-                        text = "Video Exported (${TimeFormatter.formatFileSize(exportState.outputFileSizeBytes)})",
+                        text = "Export completed • Video ready to download",
                         style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
                         color = TextPrimary
                     )
                 }
-                Text(
-                    text = "Saved locally to Movies/AutoEditorV2 & app exports.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = "File: $displayName",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "Size: ${TimeFormatter.formatFileSize(exportState.outputFileSizeBytes)} • Duration: ${TimeFormatter.formatTimestamp(exportState.outputDurationMs, includeTenths = true)} • Format: ${(exportState.outputFormat ?: ExportFormat.MP4_H264).label}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    exportState.savedDownloadsLocation?.let { dlPath ->
+                        Text(
+                            text = "Downloaded to: $dlPath",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusSuccess
+                        )
+                    }
+                    exportState.savedGalleryLocation?.let { galPath ->
+                        Text(
+                            text = "Saved to Gallery: $galPath",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusSuccess
+                        )
+                    }
+                }
+
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
                             val playIntent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(outUri, "video/mp4")
+                                setDataAndType(outUri, mimeType)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             runCatching { context.startActivity(playIntent) }
+                                .onFailure {
+                                    onReportExportError("No video player app found on this device to open $displayName.")
+                                }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = StatusSuccess),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("play_exported_video_button")
                     ) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -381,20 +518,38 @@ fun ExportPanel(
                     OutlinedButton(
                         onClick = {
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "video/mp4"
+                                type = mimeType
                                 putExtra(Intent.EXTRA_STREAM, outUri)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             runCatching {
-                                context.startActivity(Intent.createChooser(shareIntent, "Share Exported Video"))
+                                context.startActivity(Intent.createChooser(shareIntent, "Share $displayName"))
+                            }.onFailure {
+                                onReportExportError("Could not open system Share sheet for $displayName.")
                             }
                         },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("share_exported_video_button")
                     ) {
                         Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Share")
                     }
+                }
+
+                OutlinedButton(
+                    onClick = { launchDocumentSaver(displayName, mimeType) },
+                    enabled = !exportState.isSavingOrDownloading,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("save_as_folder_button")
+                ) {
+                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Save As / Choose Folder...")
                 }
             }
         }
