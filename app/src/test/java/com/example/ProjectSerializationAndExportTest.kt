@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.engine.ExportEngine
+import com.example.engine.LocalAudioMixer
 import com.example.engine.TimelineGenerator
 import com.example.engine.TimestampParser
 import com.example.model.AspectRatioPreset
@@ -224,5 +225,77 @@ class ProjectSerializationAndExportTest {
             outputUriString = "content://media/external/video/123"
         )
         assertTrue(completed.hasRenderedVideo)
+    }
+
+    @Test
+    fun `computeVisualSegments preserves all 193 assets and exact 8m50s duration`() {
+        val totalDurationMs = 530_000L // 8m50s
+        val assetCount = 193
+        val assets = (0 until assetCount).map { idx ->
+            val startSec = (idx * 530) / assetCount
+            val min = startSec / 60
+            val sec = startSec % 60
+            val ext = if (idx % 12 == 0) "mp4" else "jpg"
+            val name = "%d-%02d_clip_%03d.%s".format(min, sec, idx + 1, ext)
+            StoryboardAsset(
+                id = "asset_$idx",
+                uriString = "content://media/$name",
+                displayName = name,
+                mediaType = if (ext == "mp4") MediaType.VIDEO else MediaType.IMAGE,
+                detectedTimestampMs = idx.toLong() * (totalDurationMs / assetCount)
+            )
+        }
+
+        val generated = TimelineGenerator.generate(
+            assets = assets,
+            voiceoverDurationMs = totalDurationMs,
+            settings = ProjectSettings()
+        )
+        assertEquals(assetCount, generated.clips.size)
+
+        val segments = ExportEngine.computeVisualSegments(generated.clips, totalDurationMs)
+        val nonGapClips = segments.mapNotNull { it.clip }
+        assertEquals(assetCount, nonGapClips.size)
+        assertEquals(assets.map { it.id }, nonGapClips.map { it.sourceAssetId })
+        assertEquals(totalDurationMs, segments.sumOf { it.durationMs })
+
+        val est1080pBytes = ExportEngine.estimateRequiredStorageBytes(totalDurationMs, 1920, 1080)
+        assertTrue("Expected >300MB estimate for 8m50s 1080p render", est1080pBytes > 300L * 1024L * 1024L)
+    }
+
+    @Test
+    fun `streaming audio resampler maintains chunk continuity fade envelope and soft clipping`() {
+        val step441To48k = 44_100.0 / LocalAudioMixer.TARGET_SAMPLE_RATE.toDouble()
+        val state = LocalAudioMixer.StreamingResamplerState(step = step441To48k)
+
+        // Feed mono 44.1kHz frames split across two MediaCodec-style chunks
+        val chunk1 = FloatArray(441) { i -> kotlin.math.sin(2.0 * Math.PI * i / 441.0).toFloat() * 0.5f }
+        val chunk2 = FloatArray(441) { i -> kotlin.math.sin(2.0 * Math.PI * (i + 441) / 441.0).toFloat() * 0.5f }
+
+        val outLeft = mutableListOf<Float>()
+        val outRight = mutableListOf<Float>()
+        LocalAudioMixer.resampleBufferToStereoPairs(chunk1, srcChannels = 1, state = state, inSampleCount = chunk1.size) { l, r ->
+            outLeft += l
+            outRight += r
+        }
+        LocalAudioMixer.resampleBufferToStereoPairs(chunk2, srcChannels = 1, state = state, inSampleCount = chunk2.size) { l, r ->
+            outLeft += l
+            outRight += r
+        }
+
+        // ~20ms of 44.1kHz resampled to 48kHz yields ~960 frames
+        assertTrue(outLeft.size in 955..962)
+        assertEquals(outLeft, outRight)
+
+        // Fade envelope check
+        assertEquals(0f, LocalAudioMixer.computeFadeGainEnvelope(0L, 1000L, 1.0f, 100L, 100L), 0.001f)
+        assertEquals(1.0f, LocalAudioMixer.computeFadeGainEnvelope(500L, 1000L, 1.0f, 100L, 100L), 0.001f)
+        assertEquals(0.5f, LocalAudioMixer.computeFadeGainEnvelope(950L, 1000L, 1.0f, 100L, 100L), 0.01f)
+
+        // Soft limiter prevents integer wraparound on hot multi-track sums
+        val loudPositive = LocalAudioMixer.softLimitToPcm16(2.5f)
+        val loudNegative = LocalAudioMixer.softLimitToPcm16(-2.5f)
+        assertTrue(loudPositive in 30_000..32_767)
+        assertTrue(loudNegative in -32_768..-30_000)
     }
 }

@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.media.MediaCodecList
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -245,6 +247,21 @@ object ExportEngine {
     }
 
     /**
+     * Estimates temporary + output storage needed for rendering a timeline of [durationMs] at [width]x[height].
+     */
+    fun estimateRequiredStorageBytes(durationMs: Long, width: Int, height: Int): Long {
+        val sec = (durationMs / 1000L).coerceAtLeast(1L)
+        val pixels = width.toLong() * height.toLong()
+        val videoBytesPerSec = when {
+            pixels >= 1920L * 1080L -> 550_000L
+            pixels >= 1280L * 720L -> 320_000L
+            else -> 200_000L
+        }
+        val tempAudioBytesPerSec = 192_000L // 48kHz stereo 16-bit WAV
+        return maxOf(MIN_REQUIRED_FREE_BYTES, sec * (videoBytesPerSec + tempAudioBytesPerSec) + 16L * 1024L * 1024L)
+    }
+
+    /**
      * Converts timeline clips into a gap-free contiguous visual sequence whose total duration
      * matches [totalDurationMs], inserting black-frame segments for any opening, intermediate,
      * or trailing timeline gaps so audio and video remain synchronized end-to-end.
@@ -333,12 +350,27 @@ object ExportEngine {
             return
         }
 
-        val availableBytes = checkAvailableStorageBytes(context.filesDir)
-        if (availableBytes in 0 until MIN_REQUIRED_FREE_BYTES) {
+        val outW = project.exportConfig.resolvedWidth()
+        val outH = project.exportConfig.resolvedHeight()
+        val outFps = project.exportConfig.fps
+        val totalDurationMs = project.totalTimelineDurationMs.coerceAtLeast(500L)
+        val requiredBytes = estimateRequiredStorageBytes(totalDurationMs, outW, outH)
+        val availableFilesBytes = checkAvailableStorageBytes(context.filesDir)
+        val availableCacheBytes = checkAvailableStorageBytes(context.cacheDir)
+        val minAvail = listOf(availableFilesBytes, availableCacheBytes).filter { it >= 0L }.minOrNull() ?: -1L
+        if (minAvail in 0 until MIN_REQUIRED_FREE_BYTES) {
             _state.value = ExportProgressState(
                 isExporting = false,
                 stage = ExportStage.FAILED,
-                errorMessage = "Insufficient device storage (${TimeFormatter.formatFileSize(availableBytes)} free). Free at least 32 MB before rendering."
+                errorMessage = "Insufficient device storage (${TimeFormatter.formatFileSize(minAvail)} free). Free at least 32 MB before rendering."
+            )
+            return
+        }
+        if (minAvail in 0 until requiredBytes && totalDurationMs >= 60_000L) {
+            _state.value = ExportProgressState(
+                isExporting = false,
+                stage = ExportStage.FAILED,
+                errorMessage = "Low storage for ${TimeFormatter.formatTimestamp(totalDurationMs)} export: ${TimeFormatter.formatFileSize(minAvail)} free, ~${TimeFormatter.formatFileSize(requiredBytes)} recommended. Free space or choose 720p."
             )
             return
         }
@@ -377,13 +409,11 @@ object ExportEngine {
         val blackGapPng = File(workDir, "black_gap.png")
 
         try {
-            val totalDurationMs = project.totalTimelineDurationMs.coerceAtLeast(500L)
-
-            // Step 1: Mix all audio tracks locally (Voiceover + Music + SFX + Video Clip audio)
+            // Step 1: Mix all audio tracks locally in low-memory chunks (Voiceover + Music + SFX + Video Clip audio)
             _state.value = _state.value.copy(
                 stage = ExportStage.PROCESSING_AUDIO,
                 progressPercent = 10,
-                statusMessage = "${ExportStage.PROCESSING_AUDIO.label}: voiceover, music, SFX & video audio..."
+                statusMessage = "${ExportStage.PROCESSING_AUDIO.label}: mixing voiceover, music, SFX & video audio..."
             )
             val mixResult = LocalAudioMixer.mixProjectToWav(
                 context = context,
@@ -412,17 +442,14 @@ object ExportEngine {
             }
 
             // Step 3: Render visual timeline & Media3 Composition
+            val segments = computeVisualSegments(project.timelineClips, totalDurationMs)
             _state.value = _state.value.copy(
                 stage = ExportStage.RENDERING_VIDEO,
                 progressPercent = 18,
-                statusMessage = "${ExportStage.RENDERING_VIDEO.label}: composing clips, Ken Burns & captions..."
+                statusMessage = "${ExportStage.RENDERING_VIDEO.label}: preparing ${segments.size} timeline clip(s)..."
             )
-            val outW = project.exportConfig.resolvedWidth()
-            val outH = project.exportConfig.resolvedHeight()
-            val outFps = project.exportConfig.fps
             val viewportAspect = outW.toFloat() / outH.toFloat()
 
-            val segments = computeVisualSegments(project.timelineClips, totalDurationMs)
             val visualItems = withContext(Dispatchers.IO) {
                 buildVisualItems(
                     context = context,
@@ -433,8 +460,17 @@ object ExportEngine {
                     outW = outW,
                     outH = outH,
                     outFps = outFps
-                )
+                ) { idx, total ->
+                    if (idx == total || idx % 8 == 0) {
+                        val prepPct = 18 + ((idx.toFloat() / total.coerceAtLeast(1)) * 5f).roundToInt()
+                        _state.value = _state.value.copy(
+                            progressPercent = prepPct.coerceIn(18, 23),
+                            statusMessage = "Preparing timeline asset $idx/$total..."
+                        )
+                    }
+                }
             }
+            if (isCancelledFlag) throw CancellationException("Export cancelled")
 
             val videoSequence = EditedMediaItemSequence.withVideoFrom(visualItems)
             val audioMediaItem = MediaItem.Builder()
@@ -486,19 +522,16 @@ object ExportEngine {
 
             if (isCancelledFlag) throw CancellationException("Export cancelled")
 
-            // Step 5: Finalize & validate playable output file
+            // Step 5: Reclaim temporary WAV/image workspace immediately, then verify rendered file
             _state.value = _state.value.copy(
                 stage = ExportStage.FINALIZING,
                 progressPercent = 96,
                 statusMessage = "${ExportStage.FINALIZING.label}: verifying output file..."
             )
+            runCatching { workDir.deleteRecursively() }
 
             val verifiedDurationMs = withContext(Dispatchers.IO) {
                 verifyOutputVideoFile(outFile, totalDurationMs)
-            }
-
-            val savedGalleryUri = withContext(Dispatchers.IO) {
-                saveToMediaStoreMovies(context, outFile, outputFileName, effectiveFormat.mimeType)
             }
 
             val providerUri = FileProvider.getUriForFile(
@@ -506,12 +539,6 @@ object ExportEngine {
                 "${context.packageName}.fileprovider",
                 outFile
             )
-            val primaryUri = savedGalleryUri ?: providerUri
-            val galleryLabel = if (savedGalleryUri != null) {
-                "Movies/AutoEditorV2/$outputFileName"
-            } else {
-                null
-            }
 
             _state.value = ExportProgressState(
                 isExporting = false,
@@ -522,11 +549,9 @@ object ExportEngine {
                 outputFileName = outputFileName,
                 outputFormat = effectiveFormat,
                 outputDurationMs = verifiedDurationMs,
-                outputUriString = primaryUri.toString(),
+                outputUriString = providerUri.toString(),
                 outputFilePath = outFile.absolutePath,
                 outputFileSizeBytes = outFile.length(),
-                savedGalleryUriString = savedGalleryUri?.toString(),
-                savedGalleryLocation = galleryLabel,
                 errorMessage = null
             )
         } catch (ce: CancellationException) {
@@ -578,6 +603,14 @@ object ExportEngine {
         _state.value = _state.value.copy(isSavingOrDownloading = true, errorMessage = null)
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val freeBytes = checkAvailableStorageBytes(downloadsDir)
+                if (freeBytes in 0 until sourceFile.length()) {
+                    _state.value = _state.value.copy(isSavingOrDownloading = false)
+                    return SaveActionOutcome.Failed(
+                        "Insufficient storage in Downloads (${TimeFormatter.formatFileSize(freeBytes)} free, need ${TimeFormatter.formatFileSize(sourceFile.length())}). Free space or use Share / Save As."
+                    )
+                }
                 val result = withContext(Dispatchers.IO) {
                     saveToMediaStoreDownloads(context, sourceFile, fileName, format.mimeType)
                 }
@@ -586,8 +619,7 @@ object ExportEngine {
                     _state.value = _state.value.copy(
                         isSavingOrDownloading = false,
                         savedDownloadsUriString = result.toString(),
-                        savedDownloadsLocation = location,
-                        outputUriString = result.toString()
+                        savedDownloadsLocation = location
                     )
                     SaveActionOutcome.Saved(result, location, sourceFile.length())
                 } else {
@@ -632,6 +664,14 @@ object ExportEngine {
         _state.value = _state.value.copy(isSavingOrDownloading = true, errorMessage = null)
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                val freeBytes = checkAvailableStorageBytes(moviesDir)
+                if (freeBytes in 0 until sourceFile.length()) {
+                    _state.value = _state.value.copy(isSavingOrDownloading = false)
+                    return SaveActionOutcome.Failed(
+                        "Insufficient storage in Movies (${TimeFormatter.formatFileSize(freeBytes)} free, need ${TimeFormatter.formatFileSize(sourceFile.length())}). Free space or use Share / Save As."
+                    )
+                }
                 val result = withContext(Dispatchers.IO) {
                     saveToMediaStoreMovies(context, sourceFile, fileName, format.mimeType)
                 }
@@ -640,8 +680,7 @@ object ExportEngine {
                     _state.value = _state.value.copy(
                         isSavingOrDownloading = false,
                         savedGalleryUriString = result.toString(),
-                        savedGalleryLocation = location,
-                        outputUriString = result.toString()
+                        savedGalleryLocation = location
                     )
                     SaveActionOutcome.Saved(result, location, sourceFile.length())
                 } else {
@@ -711,8 +750,7 @@ object ExportEngine {
             _state.value = _state.value.copy(
                 isSavingOrDownloading = false,
                 savedDownloadsUriString = destinationUri.toString(),
-                savedDownloadsLocation = resolvedName,
-                outputUriString = destinationUri.toString()
+                savedDownloadsLocation = resolvedName
             )
             SaveActionOutcome.Saved(destinationUri, resolvedName, bytesWritten)
         } catch (e: Exception) {
@@ -731,7 +769,8 @@ object ExportEngine {
         viewportAspect: Float,
         outW: Int,
         outH: Int,
-        outFps: Int
+        outFps: Int,
+        onClipPrepared: (Int, Int) -> Unit = { _, _ -> }
     ): List<EditedMediaItem> {
         val result = mutableListOf<EditedMediaItem>()
         val stretchPresentation = Presentation.createForWidthAndHeight(
@@ -739,9 +778,15 @@ object ExportEngine {
             outH,
             Presentation.LAYOUT_STRETCH_TO_FIT
         )
+        // Bound textures comfortably for 193+ photo timelines while preserving sharpness for 1.18x Ken Burns
+        val maxImageDim = (max(outW, outH) * 1.35f).roundToInt().coerceIn(960, 2400)
 
         var imageCounter = 0
-        for (segment in segments) {
+        val totalSegments = segments.size
+        segments.forEachIndexed { segIdx, segment ->
+            if (isCancelledFlag) throw CancellationException("Export cancelled")
+            onClipPrepared(segIdx + 1, totalSegments)
+
             val clip = segment.clip
             val clipDurationMs = segment.durationMs.coerceAtLeast(100L)
             val clipDurationUs = clipDurationMs * 1000L
@@ -760,12 +805,17 @@ object ExportEngine {
                         )
                     )
                     .build()
-                continue
+                return@forEachIndexed
             }
 
             val rawUri = Uri.parse(clip.uriString)
+            if (!isUriReadable(context, rawUri)) {
+                throw IllegalStateException(
+                    "Cannot read timeline asset \"${clip.displayName}\". Re-import or remove it before rendering."
+                )
+            }
             val normalizedImageUri = if (clip.mediaType == MediaType.IMAGE) {
-                normalizeOversizedImageIfNeeded(context, rawUri, workDir, imageCounter++, maxDim = max(2560, max(outW, outH) * 2))
+                normalizeOversizedImageIfNeeded(context, rawUri, workDir, imageCounter++, maxDim = maxImageDim)
             } else {
                 rawUri
             }
@@ -866,7 +916,9 @@ object ExportEngine {
                 BitmapFactory.decodeStream(it, null, bounds)
             }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return uri
-            if (bounds.outWidth <= maxDim && bounds.outHeight <= maxDim) return uri
+            val exifRot = readImageExifRotationDegrees(context, uri)
+            val needsResize = bounds.outWidth > maxDim || bounds.outHeight > maxDim
+            if (!needsResize && exifRot == 0) return uri
 
             var sampleSize = 1
             while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
@@ -876,18 +928,42 @@ object ExportEngine {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            val bmp = context.contentResolver.openInputStream(uri)?.use {
+            val decoded = context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
             } ?: return uri
 
-            val normalizedFile = File(workDir, "norm_img_$index.png")
-            FileOutputStream(normalizedFile).use { out ->
-                bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+            val finalBmp = if (exifRot != 0) {
+                val matrix = Matrix().apply { postRotate(exifRot.toFloat()) }
+                val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                if (rotated !== decoded) decoded.recycle()
+                rotated
+            } else {
+                decoded
             }
-            bmp.recycle()
+
+            val normalizedFile = File(workDir, "norm_img_$index.jpg")
+            FileOutputStream(normalizedFile).use { out ->
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+            }
+            finalBmp.recycle()
             Uri.fromFile(normalizedFile)
         } catch (_: Exception) {
             uri
+        }
+    }
+
+    private fun readImageExifRotationDegrees(context: Context, uri: Uri): Int {
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                when (ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
+                    else -> 0
+                }
+            } ?: 0
+        } catch (_: Exception) {
+            0
         }
     }
 
@@ -927,8 +1003,13 @@ object ExportEngine {
                 context.contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, opts)
                 }
+                val rot = readImageExifRotationDegrees(context, uri)
                 if (opts.outWidth > 0 && opts.outHeight > 0) {
-                    opts.outWidth.toFloat() / opts.outHeight.toFloat()
+                    if (rot == 90 || rot == 270) {
+                        opts.outHeight.toFloat() / opts.outWidth.toFloat()
+                    } else {
+                        opts.outWidth.toFloat() / opts.outHeight.toFloat()
+                    }
                 } else fallback
             } else {
                 val retriever = MediaMetadataRetriever()
@@ -978,6 +1059,7 @@ object ExportEngine {
                     }
                 }
                 val builder = Transformer.Builder(context)
+                    .setMaxDelayBetweenMuxerSamplesMs(C.TIME_UNSET)
                     .addListener(listener)
 
                 if (effectiveFormat == ExportFormat.WEBM) {
@@ -1047,6 +1129,21 @@ object ExportEngine {
             expectedDurationMs
         } finally {
             runCatching { retriever.release() }
+        }
+    }
+
+    private fun isUriReadable(context: Context, uri: Uri): Boolean {
+        return try {
+            if ("file".equals(uri.scheme, ignoreCase = true)) {
+                val f = uri.path?.let(::File)
+                f != null && f.exists() && f.canRead()
+            } else {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true }
+                    ?: context.contentResolver.openInputStream(uri)?.use { true }
+                    ?: false
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -1188,6 +1285,7 @@ object ExportEngine {
         }
         private var cachedCueId: String? = null
         private var cachedBitmap: Bitmap? = null
+        private var previousBitmap: Bitmap? = null
 
         override fun getBitmap(presentationTimeUs: Long): Bitmap {
             val timeMs = presentationTimeUs / 1000L
@@ -1205,13 +1303,18 @@ object ExportEngine {
                 width = width,
                 height = height
             )
+            val stale = previousBitmap
+            previousBitmap = cachedBitmap
             cachedCueId = activeCue.id
             cachedBitmap = rendered
+            stale?.let { if (it !== rendered && !it.isRecycled) it.recycle() }
             return rendered
         }
 
         override fun release() {
             super.release()
+            previousBitmap?.let { if (!it.isRecycled) it.recycle() }
+            previousBitmap = null
             cachedBitmap?.let { if (!it.isRecycled) it.recycle() }
             cachedBitmap = null
             if (!emptyBitmap.isRecycled) {

@@ -293,6 +293,11 @@ fun ExportPanel(
         }
 
         // Output summary banner
+        val estimatedSizeBytes = ExportEngine.estimateRequiredStorageBytes(
+            uiState.project.totalTimelineDurationMs,
+            cfg.resolvedWidth(),
+            cfg.resolvedHeight()
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -304,7 +309,7 @@ fun ExportPanel(
         ) {
             Icon(Icons.Filled.Info, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(16.dp))
             Text(
-                text = "Output: ${cfg.resolvedWidth()}×${cfg.resolvedHeight()} @ ${cfg.fps}fps • ${TimeFormatter.formatTimestamp(uiState.project.totalTimelineDurationMs, true)} • 100% On-Device",
+                text = "Output: ${cfg.resolvedWidth()}×${cfg.resolvedHeight()} @ ${cfg.fps}fps • ${uiState.project.timelineClips.size} clip(s) • ${TimeFormatter.formatTimestamp(uiState.project.totalTimelineDurationMs, true)} • ~${TimeFormatter.formatFileSize(estimatedSizeBytes)} est.",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )
@@ -383,40 +388,42 @@ fun ExportPanel(
             ) {
                 Icon(Icons.Filled.MovieCreation, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Render Video")
+                Text(if (exportState.hasRenderedVideo) "Render Video Again" else "Render Video")
             }
         }
 
-        // Dedicated Download & Save Video controls (disabled until render completes)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = { onDownloadVideo(launchDocumentSaver) },
-                enabled = exportState.hasRenderedVideo && !exportState.isSavingOrDownloading,
-                colors = ButtonDefaults.buttonColors(containerColor = StatusSuccess),
-                modifier = Modifier
-                    .weight(1f)
-                    .minimumInteractiveComponentSize()
-                    .testTag("download_video_button")
+        // Pre-render disabled Download & Save affordances (replaced by prominent active CTA card once rendered)
+        if (!exportState.hasRenderedVideo) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(if (exportState.isSavingOrDownloading) "Saving..." else "Download Video")
-            }
+                Button(
+                    onClick = { onDownloadVideo(launchDocumentSaver) },
+                    enabled = false,
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusSuccess),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("download_video_button")
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("DOWNLOAD VIDEO")
+                }
 
-            OutlinedButton(
-                onClick = { onSaveVideo(launchDocumentSaver) },
-                enabled = exportState.hasRenderedVideo && !exportState.isSavingOrDownloading,
-                modifier = Modifier
-                    .weight(1f)
-                    .minimumInteractiveComponentSize()
-                    .testTag("save_video_button")
-            ) {
-                Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Save Video")
+                OutlinedButton(
+                    onClick = { onSaveVideo(launchDocumentSaver) },
+                    enabled = false,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("save_video_button")
+                ) {
+                    Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Save Video")
+                }
             }
         }
 
@@ -428,15 +435,28 @@ fun ExportPanel(
                     .background(StatusErrorContainer)
                     .border(1.dp, StatusError, RoundedCornerShape(10.dp))
                     .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = exportState.errorMessage,
                     style = MaterialTheme.typography.bodySmall,
                     color = TextPrimary
                 )
-                OutlinedButton(onClick = onClearExportResult) {
-                    Text("Dismiss")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onStartExport,
+                        enabled = uiState.project.timelineClips.isNotEmpty() && !exportState.isExporting,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text("Retry Render")
+                    }
+                    OutlinedButton(
+                        onClick = onClearExportResult,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text("Dismiss")
+                    }
                 }
             }
         }
@@ -453,12 +473,12 @@ fun ExportPanel(
                     .background(Color(0xFF102A1C))
                     .border(1.dp, StatusSuccess, RoundedCornerShape(12.dp))
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = StatusSuccess)
                     Text(
-                        text = "Export completed • Video ready to download",
+                        text = "Render complete • Ready to download",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = TextPrimary
@@ -493,7 +513,37 @@ fun ExportPanel(
                     }
                 }
 
+                // Prominent activated DOWNLOAD VIDEO button
+                Button(
+                    onClick = { onDownloadVideo(launchDocumentSaver) },
+                    enabled = !exportState.isSavingOrDownloading,
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusSuccess),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("download_video_button")
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (exportState.isSavingOrDownloading) "DOWNLOADING..." else "DOWNLOAD VIDEO",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onSaveVideo(launchDocumentSaver) },
+                        enabled = !exportState.isSavingOrDownloading,
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("save_video_button")
+                    ) {
+                        Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save Video")
+                    }
                     Button(
                         onClick = {
                             val playIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -505,7 +555,7 @@ fun ExportPanel(
                                     onReportExportError("No video player app found on this device to open $displayName.")
                                 }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = StatusSuccess),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
                         modifier = Modifier
                             .weight(1f)
                             .minimumInteractiveComponentSize()
@@ -515,6 +565,9 @@ fun ExportPanel(
                         Spacer(Modifier.width(4.dp))
                         Text("Play")
                     }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -537,19 +590,18 @@ fun ExportPanel(
                         Spacer(Modifier.width(4.dp))
                         Text("Share")
                     }
-                }
-
-                OutlinedButton(
-                    onClick = { launchDocumentSaver(displayName, mimeType) },
-                    enabled = !exportState.isSavingOrDownloading,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("save_as_folder_button")
-                ) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Save As / Choose Folder...")
+                    OutlinedButton(
+                        onClick = { launchDocumentSaver(displayName, mimeType) },
+                        enabled = !exportState.isSavingOrDownloading,
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("save_as_folder_button")
+                    ) {
+                        Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save As...")
+                    }
                 }
             }
         }
