@@ -214,6 +214,16 @@ class ProjectSerializationAndExportTest {
         )
         assertFalse(failed.hasRenderedVideo)
 
+        val zeroBytesCompleted = ExportEngine.ExportProgressState(
+            isExporting = false,
+            stage = ExportEngine.ExportStage.COMPLETED,
+            progressPercent = 100,
+            outputFileName = "AutoEditor_Final_Video.mp4",
+            outputFilePath = "/data/user/0/com.example/files/exports/out.mp4",
+            outputFileSizeBytes = 0L
+        )
+        assertFalse(zeroBytesCompleted.hasRenderedVideo)
+
         val completed = ExportEngine.ExportProgressState(
             isExporting = false,
             stage = ExportEngine.ExportStage.COMPLETED,
@@ -222,9 +232,13 @@ class ProjectSerializationAndExportTest {
             outputFilePath = "/data/user/0/com.example/files/exports/out.mp4",
             outputFileSizeBytes = 2_450_000L,
             outputDurationMs = 15_000L,
-            outputUriString = "content://media/external/video/123"
+            outputUriString = "content://media/external/video/123",
+            hasVerifiedAudioTrack = true
         )
         assertTrue(completed.hasRenderedVideo)
+        assertEquals("Preparing video...", ExportEngine.ExportStage.PREPARING_MEDIA.label)
+        assertEquals("Rendering video...", ExportEngine.ExportStage.ENCODING.label)
+        assertEquals("Video rendered successfully.", ExportEngine.ExportStage.COMPLETED.label)
     }
 
     @Test

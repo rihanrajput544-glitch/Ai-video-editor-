@@ -266,7 +266,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(
                     lastSavedAtMs = System.currentTimeMillis(),
-                    statusBannerMessage = "Saved \"${proj.name}\" locally."
+                    statusBannerMessage = "Project \"${proj.name}\" saved locally (project data only — use Export tab to download MP4)."
                 )
             }
         }
@@ -1005,7 +1005,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 is ExportEngine.SaveActionOutcome.Saved -> {
                     _uiState.update {
                         it.copy(
-                            statusBannerMessage = "Downloaded to ${outcome.locationLabel} (${TimeFormatter.formatFileSize(outcome.bytesWritten)}).",
+                            statusBannerMessage = "Download started. Saved MP4 to ${outcome.locationLabel} (${TimeFormatter.formatFileSize(outcome.bytesWritten)}).",
                             errorBannerMessage = null
                         )
                     }
@@ -1047,7 +1047,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 is ExportEngine.SaveActionOutcome.Saved -> {
                     _uiState.update {
                         it.copy(
-                            statusBannerMessage = "Video saved as ${outcome.locationLabel} (${TimeFormatter.formatFileSize(outcome.bytesWritten)}).",
+                            statusBannerMessage = "Download started. Saved video as ${outcome.locationLabel} (${TimeFormatter.formatFileSize(outcome.bytesWritten)}).",
                             errorBannerMessage = null
                         )
                     }

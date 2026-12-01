@@ -409,7 +409,7 @@ fun ExportPanel(
                 ) {
                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("DOWNLOAD VIDEO")
+                    Text("DOWNLOAD FINAL VIDEO")
                 }
 
                 OutlinedButton(
@@ -478,7 +478,7 @@ fun ExportPanel(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = StatusSuccess)
                     Text(
-                        text = "Render complete • Ready to download",
+                        text = "Video rendered successfully.",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = TextPrimary
@@ -487,21 +487,32 @@ fun ExportPanel(
 
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
-                        text = "File: $displayName",
+                        text = "Destination: Internal Storage/Download/$displayName",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.SemiBold,
                         color = TextPrimary
                     )
+                    val streamSummary = buildString {
+                        append("Size: ${TimeFormatter.formatFileSize(exportState.outputFileSizeBytes)}")
+                        append(" • Duration: ${TimeFormatter.formatTimestamp(exportState.outputDurationMs, includeTenths = true)}")
+                        if (exportState.hasVerifiedAudioTrack) {
+                            append(" • Synced A/V")
+                        }
+                        exportState.verifiedResolution?.let { res ->
+                            if (res != "0×0") append(" • $res")
+                        }
+                    }
                     Text(
-                        text = "Size: ${TimeFormatter.formatFileSize(exportState.outputFileSizeBytes)} • Duration: ${TimeFormatter.formatTimestamp(exportState.outputDurationMs, includeTenths = true)} • Format: ${(exportState.outputFormat ?: ExportFormat.MP4_H264).label}",
+                        text = streamSummary,
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
-                    exportState.savedDownloadsLocation?.let { dlPath ->
+                    exportState.downloadStatusMessage?.let { dlMsg ->
                         Text(
-                            text = "Downloaded to: $dlPath",
+                            text = dlMsg,
                             style = MaterialTheme.typography.labelSmall,
-                            color = StatusSuccess
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (exportState.downloadErrorMessage != null) StatusError else StatusSuccess
                         )
                     }
                     exportState.savedGalleryLocation?.let { galPath ->
@@ -513,7 +524,42 @@ fun ExportPanel(
                     }
                 }
 
-                // Prominent activated DOWNLOAD VIDEO button
+                if (exportState.downloadErrorMessage != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(StatusErrorContainer)
+                            .border(1.dp, StatusError, RoundedCornerShape(8.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = exportState.downloadErrorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onDownloadVideo(launchDocumentSaver) },
+                                enabled = !exportState.isSavingOrDownloading,
+                                colors = ButtonDefaults.buttonColors(containerColor = StatusSuccess),
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Text("Retry Download")
+                            }
+                            OutlinedButton(
+                                onClick = { launchDocumentSaver(displayName, mimeType) },
+                                enabled = !exportState.isSavingOrDownloading,
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Text("Save As...")
+                            }
+                        }
+                    }
+                }
+
+                // Prominent activated DOWNLOAD FINAL VIDEO button
                 Button(
                     onClick = { onDownloadVideo(launchDocumentSaver) },
                     enabled = !exportState.isSavingOrDownloading,
@@ -526,7 +572,7 @@ fun ExportPanel(
                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (exportState.isSavingOrDownloading) "DOWNLOADING..." else "DOWNLOAD VIDEO",
+                        text = if (exportState.isSavingOrDownloading) "Preparing download..." else "DOWNLOAD FINAL VIDEO",
                         fontWeight = FontWeight.Bold
                     )
                 }

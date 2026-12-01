@@ -78,12 +78,12 @@ object ExportEngine {
 
     enum class ExportStage(val label: String) {
         IDLE("Ready to render"),
-        PREPARING_MEDIA("Preparing media"),
-        PROCESSING_AUDIO("Processing audio"),
-        RENDERING_VIDEO("Rendering video"),
-        ENCODING("Encoding"),
-        FINALIZING("Finalizing file"),
-        COMPLETED("Export completed"),
+        PREPARING_MEDIA("Preparing video..."),
+        PROCESSING_AUDIO("Rendering video..."),
+        RENDERING_VIDEO("Rendering video..."),
+        ENCODING("Rendering video..."),
+        FINALIZING("Rendering video..."),
+        COMPLETED("Video rendered successfully."),
         FAILED("Export failed"),
         CANCELLED("Export cancelled")
     }
@@ -125,6 +125,14 @@ object ExportEngine {
         data class Failed(val message: String) : SaveActionOutcome()
     }
 
+    data class VerifiedVideoInfo(
+        val durationMs: Long,
+        val hasVideo: Boolean,
+        val hasAudio: Boolean,
+        val width: Int,
+        val height: Int
+    )
+
     data class ExportProgressState(
         val isExporting: Boolean = false,
         val stage: ExportStage = ExportStage.IDLE,
@@ -137,11 +145,15 @@ object ExportEngine {
         val outputUriString: String? = null,
         val outputFilePath: String? = null,
         val outputFileSizeBytes: Long = 0L,
+        val hasVerifiedAudioTrack: Boolean = false,
+        val verifiedResolution: String? = null,
         val savedDownloadsUriString: String? = null,
         val savedDownloadsLocation: String? = null,
         val savedGalleryUriString: String? = null,
         val savedGalleryLocation: String? = null,
         val isSavingOrDownloading: Boolean = false,
+        val downloadStatusMessage: String? = null,
+        val downloadErrorMessage: String? = null,
         val errorMessage: String? = null
     ) {
         val hasRenderedVideo: Boolean
@@ -392,7 +404,7 @@ object ExportEngine {
             isExporting = true,
             stage = ExportStage.PREPARING_MEDIA,
             progressPercent = 3,
-            statusMessage = "${formatNotice}Preparing media workspace..."
+            statusMessage = "Preparing video... ${formatNotice}Initializing local workspace..."
         )
 
         val workDir = File(context.cacheDir, "export_work_${System.currentTimeMillis()}").apply { mkdirs() }
@@ -413,7 +425,7 @@ object ExportEngine {
             _state.value = _state.value.copy(
                 stage = ExportStage.PROCESSING_AUDIO,
                 progressPercent = 10,
-                statusMessage = "${ExportStage.PROCESSING_AUDIO.label}: mixing voiceover, music, SFX & video audio..."
+                statusMessage = "Rendering video... Mixing voiceover, music, SFX & video audio..."
             )
             val mixResult = LocalAudioMixer.mixProjectToWav(
                 context = context,
@@ -421,7 +433,7 @@ object ExportEngine {
                 totalDurationMs = totalDurationMs,
                 outputWavFile = mixedWavFile
             ) { msg ->
-                _state.value = _state.value.copy(statusMessage = msg)
+                _state.value = _state.value.copy(statusMessage = "Rendering video... $msg")
             }
             if (mixResult.isFailure) {
                 throw mixResult.exceptionOrNull() ?: IllegalStateException("Audio mixing failed")
@@ -526,12 +538,12 @@ object ExportEngine {
             _state.value = _state.value.copy(
                 stage = ExportStage.FINALIZING,
                 progressPercent = 96,
-                statusMessage = "${ExportStage.FINALIZING.label}: verifying output file..."
+                statusMessage = "Rendering video... Verifying playable MP4 & synchronized audio..."
             )
             runCatching { workDir.deleteRecursively() }
 
-            val verifiedDurationMs = withContext(Dispatchers.IO) {
-                verifyOutputVideoFile(outFile, totalDurationMs)
+            val verifiedInfo = withContext(Dispatchers.IO) {
+                verifyOutputVideoFile(outFile, totalDurationMs, expectAudioStream = true)
             }
 
             val providerUri = FileProvider.getUriForFile(
@@ -544,14 +556,16 @@ object ExportEngine {
                 isExporting = false,
                 stage = ExportStage.COMPLETED,
                 progressPercent = 100,
-                statusMessage = ExportStage.COMPLETED.label,
+                statusMessage = "Video rendered successfully.",
                 estimatedRemainingSec = 0,
                 outputFileName = outputFileName,
                 outputFormat = effectiveFormat,
-                outputDurationMs = verifiedDurationMs,
+                outputDurationMs = verifiedInfo.durationMs,
                 outputUriString = providerUri.toString(),
                 outputFilePath = outFile.absolutePath,
                 outputFileSizeBytes = outFile.length(),
+                hasVerifiedAudioTrack = verifiedInfo.hasAudio,
+                verifiedResolution = "${verifiedInfo.width}×${verifiedInfo.height}",
                 errorMessage = null
             )
         } catch (ce: CancellationException) {
@@ -584,7 +598,7 @@ object ExportEngine {
     }
 
     /**
-     * Downloads the already-rendered video into the device's public Downloads folder (API 29+)
+     * Downloads the already-rendered video into Internal Storage/Download/ (API 29+)
      * with zero storage permissions, or requests a system document picker on API < 29.
      */
     suspend fun downloadToDeviceDownloads(context: Context): SaveActionOutcome {
@@ -593,54 +607,104 @@ object ExportEngine {
         val fileName = snapshot.outputFileName
         val format = snapshot.outputFormat ?: ExportFormat.MP4_H264
         if (path.isNullOrBlank() || fileName.isNullOrBlank()) {
-            return SaveActionOutcome.Failed("No rendered video is available yet. Render the video first.")
+            val msg = "Download failed — Retry. No rendered video is available yet."
+            _state.value = _state.value.copy(downloadStatusMessage = "Download failed — Retry.", downloadErrorMessage = msg)
+            return SaveActionOutcome.Failed(msg)
         }
         val sourceFile = File(path)
         if (!sourceFile.exists() || sourceFile.length() <= 0L) {
-            return SaveActionOutcome.Failed("Rendered video file is missing or empty. Please render again.")
+            val msg = "Download failed — Retry. Rendered video file is missing or 0 bytes."
+            _state.value = _state.value.copy(downloadStatusMessage = "Download failed — Retry.", downloadErrorMessage = msg)
+            return SaveActionOutcome.Failed(msg)
         }
 
-        _state.value = _state.value.copy(isSavingOrDownloading = true, errorMessage = null)
+        _state.value = _state.value.copy(
+            isSavingOrDownloading = true,
+            downloadStatusMessage = "Preparing download...",
+            downloadErrorMessage = null,
+            errorMessage = null
+        )
         return try {
+            // Re-verify rendered file integrity right before downloading
+            withContext(Dispatchers.IO) {
+                verifyOutputVideoFile(sourceFile, snapshot.outputDurationMs.coerceAtLeast(100L), expectAudioStream = true)
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 val freeBytes = checkAvailableStorageBytes(downloadsDir)
                 if (freeBytes in 0 until sourceFile.length()) {
-                    _state.value = _state.value.copy(isSavingOrDownloading = false)
-                    return SaveActionOutcome.Failed(
-                        "Insufficient storage in Downloads (${TimeFormatter.formatFileSize(freeBytes)} free, need ${TimeFormatter.formatFileSize(sourceFile.length())}). Free space or use Share / Save As."
+                    val msg = "Download failed — Retry. Insufficient space in Downloads (${TimeFormatter.formatFileSize(freeBytes)} free, need ${TimeFormatter.formatFileSize(sourceFile.length())})."
+                    _state.value = _state.value.copy(
+                        isSavingOrDownloading = false,
+                        downloadStatusMessage = "Download failed — Retry.",
+                        downloadErrorMessage = msg
                     )
+                    return SaveActionOutcome.Failed(msg)
                 }
+
+                _state.value = _state.value.copy(downloadStatusMessage = "Download started.")
                 val result = withContext(Dispatchers.IO) {
                     saveToMediaStoreDownloads(context, sourceFile, fileName, format.mimeType)
                 }
                 if (result != null) {
-                    val location = "Downloads/$fileName"
+                    val writtenOk = withContext(Dispatchers.IO) {
+                        verifySavedUriNonEmpty(context, result)
+                    }
+                    if (!writtenOk) {
+                        runCatching { context.contentResolver.delete(result, null, null) }
+                        val msg = "Download failed — Retry. Output file could not be verified in Downloads."
+                        _state.value = _state.value.copy(
+                            isSavingOrDownloading = false,
+                            downloadStatusMessage = "Download failed — Retry.",
+                            downloadErrorMessage = msg
+                        )
+                        return SaveActionOutcome.Failed(msg)
+                    }
+
+                    val actualName = withContext(Dispatchers.IO) {
+                        MediaMetadataHelper.queryUriInfo(context, result).displayName.ifBlank { fileName }
+                    }
+                    val location = "Internal Storage/Download/$actualName"
                     _state.value = _state.value.copy(
                         isSavingOrDownloading = false,
                         savedDownloadsUriString = result.toString(),
-                        savedDownloadsLocation = location
+                        savedDownloadsLocation = location,
+                        downloadStatusMessage = "Download started. Saved to $location",
+                        downloadErrorMessage = null
                     )
                     SaveActionOutcome.Saved(result, location, sourceFile.length())
                 } else {
-                    _state.value = _state.value.copy(isSavingOrDownloading = false)
+                    _state.value = _state.value.copy(
+                        isSavingOrDownloading = false,
+                        downloadStatusMessage = "Choose Download folder to save $fileName..."
+                    )
                     SaveActionOutcome.NeedsDocumentPicker(
                         suggestedFileName = fileName,
                         mimeType = format.mimeType,
-                        reason = "Choose a destination folder to save $fileName."
+                        reason = "Choose Download folder to save $fileName."
                     )
                 }
             } else {
-                _state.value = _state.value.copy(isSavingOrDownloading = false)
+                _state.value = _state.value.copy(
+                    isSavingOrDownloading = false,
+                    downloadStatusMessage = "Choose Download folder to save $fileName..."
+                )
                 SaveActionOutcome.NeedsDocumentPicker(
                     suggestedFileName = fileName,
                     mimeType = format.mimeType,
-                    reason = "Choose where to save $fileName on your device."
+                    reason = "Choose Download folder to save $fileName."
                 )
             }
         } catch (e: Exception) {
-            _state.value = _state.value.copy(isSavingOrDownloading = false)
-            SaveActionOutcome.Failed(e.message ?: "Failed to save video to Downloads.")
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: "Could not save video to Downloads."
+            val msg = "Download failed — Retry. $detail"
+            _state.value = _state.value.copy(
+                isSavingOrDownloading = false,
+                downloadStatusMessage = "Download failed — Retry.",
+                downloadErrorMessage = msg
+            )
+            SaveActionOutcome.Failed(msg)
         }
     }
 
@@ -720,7 +784,12 @@ object ExportEngine {
             return SaveActionOutcome.Failed("Rendered video file is missing or empty.")
         }
 
-        _state.value = _state.value.copy(isSavingOrDownloading = true, errorMessage = null)
+        _state.value = _state.value.copy(
+            isSavingOrDownloading = true,
+            downloadStatusMessage = "Download started.",
+            downloadErrorMessage = null,
+            errorMessage = null
+        )
         return try {
             val bytesWritten = withContext(Dispatchers.IO) {
                 context.contentResolver.openOutputStream(destinationUri)?.use { rawOut ->
@@ -750,14 +819,19 @@ object ExportEngine {
             _state.value = _state.value.copy(
                 isSavingOrDownloading = false,
                 savedDownloadsUriString = destinationUri.toString(),
-                savedDownloadsLocation = resolvedName
+                savedDownloadsLocation = resolvedName,
+                downloadStatusMessage = "Download started. Saved as $resolvedName",
+                downloadErrorMessage = null
             )
             SaveActionOutcome.Saved(destinationUri, resolvedName, bytesWritten)
         } catch (e: Exception) {
-            _state.value = _state.value.copy(isSavingOrDownloading = false)
-            SaveActionOutcome.Failed(
-                e.message ?: "Could not save video to selected location. Check free storage space."
+            val msg = "Download failed — Retry. ${e.message ?: "Could not save video to selected location."}"
+            _state.value = _state.value.copy(
+                isSavingOrDownloading = false,
+                downloadStatusMessage = "Download failed — Retry.",
+                downloadErrorMessage = msg
             )
+            SaveActionOutcome.Failed(msg)
         }
     }
 
@@ -1110,7 +1184,11 @@ object ExportEngine {
         exportError.get()?.let { throw it }
     }
 
-    private fun verifyOutputVideoFile(outFile: File, expectedDurationMs: Long): Long {
+    private fun verifyOutputVideoFile(
+        outFile: File,
+        expectedDurationMs: Long,
+        expectAudioStream: Boolean = true
+    ): VerifiedVideoInfo {
         if (!outFile.exists() || outFile.length() <= 0L) {
             throw IllegalStateException("Rendered output file was not produced or is 0 bytes.")
         }
@@ -1118,17 +1196,44 @@ object ExportEngine {
         return try {
             retriever.setDataSource(outFile.absolutePath)
             val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+                .equals("yes", ignoreCase = true)
+            val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+                .equals("yes", ignoreCase = true)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
-            if (!hasVideo.equals("yes", ignoreCase = true) && durationMs <= 0L) {
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+
+            if (!hasVideo || durationMs <= 0L) {
                 throw IllegalStateException("Rendered file does not contain a valid playable video stream.")
             }
-            if (durationMs > 0L) durationMs else expectedDurationMs
+            if (expectAudioStream && !hasAudio) {
+                throw IllegalStateException("Rendered video is missing its audio track.")
+            }
+            VerifiedVideoInfo(
+                durationMs = if (durationMs > 0L) durationMs else expectedDurationMs,
+                hasVideo = hasVideo,
+                hasAudio = hasAudio,
+                width = width,
+                height = height
+            )
         } catch (e: Exception) {
             if (e is IllegalStateException) throw e
-            expectedDurationMs
+            throw IllegalStateException("Rendered file could not be verified as a playable video: ${e.message}", e)
         } finally {
             runCatching { retriever.release() }
+        }
+    }
+
+    private fun verifySavedUriNonEmpty(context: Context, uri: Uri): Boolean {
+        return try {
+            val fdLength = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            if (fdLength > 0L) return true
+            MediaMetadataHelper.queryUriInfo(context, uri).sizeBytes > 0L
+        } catch (_: Exception) {
+            false
         }
     }
 
